@@ -68,6 +68,7 @@ object Transitous {
         val isMajorHub: Boolean = false,
         val lineName: String? = null,
         val lineColorHex: String? = null,
+        val directionBearings: Map<String, Float> = emptyMap(),
     )
 
     @Serializable
@@ -127,7 +128,12 @@ object Transitous {
                         stopId = it.id,
                         lat = it.latitud,
                         lon = it.longitud,
-                        lineas = it.resolvedLines()
+                        lineas = it.resolvedLines(),
+                        directionBearings = it.direcciones.mapNotNull { d ->
+                            val b = d.bearing ?: return@mapNotNull null
+                            val l = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(d.linea)
+                            if (l.isBlank()) null else l to b.toFloat()
+                        }.toMap(),
                     )
                 }
             } else emptyList()

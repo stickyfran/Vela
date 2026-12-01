@@ -28,7 +28,9 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.zip.GZIPInputStream
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Cliente de integración nativa para la red de transporte de Argentina (Transporte YA) en Vela Maps.
@@ -120,6 +122,8 @@ object TransporteYaClient {
         val patente: String? = null,
         val timestamp: Long = 0L,
         val fueraServicio: Boolean = false,
+        val sentido: Int = -1,
+        val directionKnown: Boolean = false,
         val color: String? = null,
         val recorrido_realizado: RecorridoRealizado? = null
     ) {
@@ -324,9 +328,15 @@ object TransporteYaClient {
         val puntos: List<List<Double>> = emptyList()
     )
 
+    data class RouteSegment(
+        val points: List<LatLng>,
+        val sentido: Int = -1
+    )
+
     data class RoutePath(
         val segments: List<List<LatLng>> = emptyList(),
-        val colorHex: String? = null
+        val colorHex: String? = null,
+        val richSegments: List<RouteSegment> = emptyList()
     )
 
     // Caché LRU acotado a 60 recorridos en memoria para evitar crecimiento ilimitado
@@ -346,6 +356,7 @@ object TransporteYaClient {
         return runCatching {
             val resp = json.decodeFromString<RouteSegmentsResponse>(text)
             val allSegments = mutableListOf<List<LatLng>>()
+            val allRichSegments = mutableListOf<RouteSegment>()
             for (r in resp.rutas) {
                 for (ram in r.ramales) {
                     for (seg in ram.segmentos) {
@@ -365,16 +376,120 @@ object TransporteYaClient {
                         }
                         if (pts.size >= 2) {
                             allSegments.add(pts)
+                            allRichSegments.add(RouteSegment(points = pts, sentido = seg.sentido))
                         }
                     }
                 }
             }
-            val path = RoutePath(segments = allSegments, colorHex = getLineColor(clean))
+            val path = RoutePath(segments = allSegments, colorHex = getLineColor(clean), richSegments = allRichSegments)
             synchronized(routeCache) {
                 routeCache[clean] = path
             }
             path
         }.getOrDefault(RoutePath())
+    }
+
+    private fun bearingDeg(a: LatLng, b: LatLng): Float {
+        val lat1 = Math.toRadians(a.lat)
+        val lat2 = Math.toRadians(b.lat)
+        val dLon = Math.toRadians(b.lng - a.lng)
+        val y = sin(dLon) * cos(lat2)
+        val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+        return ((Math.toDegrees(atan2(y, x)) + 360.0) % 360.0).toFloat()
+    }
+
+    private fun angleDiffDeg(a: Float, b: Float): Float {
+        val diff = ((a - b + 540f) % 360f) - 180f
+        return abs(diff)
+    }
+
+    /**
+     * Determina el [sentido] (0 o 1) de una línea que pasa por la parada dada usando su [directionBearings]
+     * y la proximidad geométrica a cada segmento de [routePath].
+     */
+    fun resolveStopSentidoForLine(
+        routePath: RoutePath,
+        stopLat: Double,
+        stopLng: Double,
+        stopBearings: Map<String, Float>,
+        cleanLine: String
+    ): Int? {
+        val segs = routePath.richSegments.filter { it.sentido in 0..1 && it.points.size >= 2 }
+        if (segs.isEmpty()) return null
+        val stopLoc = LatLng(stopLat, stopLng)
+        val targetBearing = stopBearings[cleanLine] ?: stopBearings.values.firstOrNull()
+
+        var bestSentidoByAngle: Int? = null
+        var bestAngleScore = Float.MAX_VALUE
+        val minDistBySentido = mutableMapOf<Int, Double>()
+
+        for (seg in segs) {
+            var bestIdx = 0
+            var minDist = Double.MAX_VALUE
+            for (i in seg.points.indices) {
+                val d = seg.points[i].distanceTo(stopLoc)
+                if (d < minDist) {
+                    minDist = d
+                    bestIdx = i
+                }
+            }
+            val prevMin = minDistBySentido[seg.sentido]
+            if (prevMin == null || minDist < prevMin) {
+                minDistBySentido[seg.sentido] = minDist
+            }
+            if (targetBearing != null && minDist <= 300.0) {
+                val p1 = seg.points[(bestIdx - 1).coerceAtLeast(0)]
+                val p2 = seg.points[(bestIdx + 1).coerceAtMost(seg.points.lastIndex)]
+                if (p1 != p2) {
+                    val segB = bearingDeg(p1, p2)
+                    val delta = angleDiffDeg(segB, targetBearing)
+                    // Preferimos el segmento con menor diferencia angular (desempatando por distancia)
+                    val score = delta + (minDist.toFloat() * 0.1f)
+                    if (delta <= 85f && score < bestAngleScore) {
+                        bestAngleScore = score
+                        bestSentidoByAngle = seg.sentido
+                    }
+                }
+            }
+        }
+        if (bestSentidoByAngle != null) return bestSentidoByAngle
+
+        val d0 = minDistBySentido[0]
+        val d1 = minDistBySentido[1]
+        if (d0 != null && d1 != null && abs(d0 - d1) >= 8.0) {
+            return if (d0 < d1) 0 else 1
+        }
+        return null
+    }
+
+    /** Filtra vehículos en vivo según el sentido resuelto de la parada y/o el bearing de la parada */
+    fun filterBusesByDirection(
+        vehicles: List<VehiclePosition>,
+        sentidoByLine: Map<String, Int>,
+        stopBearings: Map<String, Float>,
+        wantOpposite: Boolean
+    ): List<VehiclePosition> {
+        if (sentidoByLine.isEmpty() && stopBearings.isEmpty()) return vehicles
+        val fallbackBearing = stopBearings.values.firstOrNull()
+        return vehicles.filter { v ->
+            val clean = cleanLineQuery(v.displayLine)
+            val baseSentido = sentidoByLine[clean]
+            val targetSentido = if (baseSentido != null) {
+                if (wantOpposite) 1 - baseSentido else baseSentido
+            } else null
+
+            if (targetSentido != null && v.sentido in 0..1) {
+                v.sentido == targetSentido
+            } else {
+                val baseBearing = stopBearings[clean] ?: fallbackBearing
+                if (baseBearing != null && v.directionKnown) {
+                    val effectiveBearing = if (wantOpposite) (baseBearing + 180f) % 360f else baseBearing
+                    angleDiffDeg(v.bearing, effectiveBearing) <= 85f
+                } else {
+                    true
+                }
+            }
+        }
     }
 
     /**
@@ -915,8 +1030,12 @@ object TransporteYaClient {
         }
     }
 
+    @Volatile
+    private var cachedAllTrenStops: List<app.vela.core.data.transit.Transitous.MapStop>? = null
+
     fun getTrenStops(): List<app.vela.core.data.transit.Transitous.MapStop> {
-        return listOf(
+        cachedAllTrenStops?.let { return it }
+        val curated = listOf(
             // Hubs y terminales principales
             app.vela.core.data.transit.Transitous.MapStop("Retiro Mitre", "tren:ret_mitre", null, -34.5916, -58.3750, isTren = true, isMajorHub = true, lineName = "Línea Mitre", lineColorHex = "#0072BC", lineas = listOf("Mitre")),
             app.vela.core.data.transit.Transitous.MapStop("Retiro San Martín", "tren:ret_sm", null, -34.5908, -58.3768, isTren = true, isMajorHub = true, lineName = "Línea San Martín", lineColorHex = "#2E3192", lineas = listOf("San Martín")),
@@ -991,6 +1110,16 @@ object TransporteYaClient {
             app.vela.core.data.transit.Transitous.MapStop("Martín Coronado", "tren:m_coronado", null, -34.5861, -58.5869, isTren = true, lineName = "Línea Urquiza", lineColorHex = "#F58220", lineas = listOf("Urquiza")),
             app.vela.core.data.transit.Transitous.MapStop("General Lemos", "tren:lemos", null, -34.5381, -58.7100, isTren = true, lineName = "Línea Urquiza", lineColorHex = "#F58220", lineas = listOf("Urquiza"))
         )
+        val merged = curated.toMutableList()
+        for (extra in AmbaTrainStations.all) {
+            val dup = curated.any { c ->
+                abs(c.lat - extra.lat) < 0.0018 && abs(c.lon - extra.lon) < 0.0018 &&
+                    (c.lineas.firstOrNull() == extra.lineas.firstOrNull() || c.name.equals(extra.name, ignoreCase = true))
+            }
+            if (!dup) merged.add(extra)
+        }
+        cachedAllTrenStops = merged
+        return merged
     }
 
     fun getSubteTrenStopsInBox(

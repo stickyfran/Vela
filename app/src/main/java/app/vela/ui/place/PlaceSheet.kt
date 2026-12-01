@@ -303,6 +303,9 @@ fun PlaceSheet(
     stopDepartures: app.vela.core.model.StopDepartures? = null,
     stopDeparturesLoading: Boolean = false,
     stopDeparturesCachedAt: Long? = null,
+    stopDirectionFilter: app.vela.ui.map.StopDirectionFilter = app.vela.ui.map.StopDirectionFilter.THIS_DIRECTION,
+    stopHasDirectionInfo: Boolean = false,
+    onCycleStopDirection: () -> Unit = {},
     onTapRoute: (app.vela.core.model.StopDepartureLine) -> Unit = {},
     onClose: () -> Unit,
     onToggleSave: () -> Unit,
@@ -1225,7 +1228,18 @@ fun PlaceSheet(
             }
                 },
             ) {
-            StopDepartureBoard(stopDepartures, stopDeparturesLoading, ink, dim, dark, onTapRoute, stopDeparturesCachedAt)
+            StopDepartureBoard(
+                d = stopDepartures,
+                loading = stopDeparturesLoading,
+                ink = ink,
+                dim = dim,
+                dark = dark,
+                onTapRoute = onTapRoute,
+                cachedAt = stopDeparturesCachedAt,
+                directionFilter = stopDirectionFilter,
+                hasDirectionInfo = stopHasDirectionInfo,
+                onCycleDirection = onCycleStopDirection,
+            )
             // A bike-share station: its free bikes and docks (SPEC 8, Bike-share stations).
             place.bikeShare?.let { BikeShareLine(it, ink, dim) }
             // Gas stations: the fuel price, bold, first in the body like Google's gas prices card
@@ -2870,12 +2884,45 @@ private fun StopDepartureBoard(
     dark: Boolean,
     onTapRoute: (app.vela.core.model.StopDepartureLine) -> Unit = {},
     cachedAt: Long? = null,
+    directionFilter: app.vela.ui.map.StopDirectionFilter = app.vela.ui.map.StopDirectionFilter.THIS_DIRECTION,
+    hasDirectionInfo: Boolean = false,
+    onCycleDirection: () -> Unit = {},
 ) {
     if (d == null && !loading) return
     Spacer(Modifier.height(14.dp))
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Icon(Sym.DirectionsTransit, contentDescription = null, tint = dim, modifier = Modifier.size(18.dp))
-        Text(stringResource(R.string.place_departures), style = MaterialTheme.typography.titleSmall, color = ink)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Sym.DirectionsTransit, contentDescription = null, tint = dim, modifier = Modifier.size(18.dp))
+            Text(stringResource(R.string.place_departures), style = MaterialTheme.typography.titleSmall, color = ink)
+        }
+        if (hasDirectionInfo) {
+            val dirLabel = when (directionFilter) {
+                app.vela.ui.map.StopDirectionFilter.THIS_DIRECTION -> "Este sentido"
+                app.vela.ui.map.StopDirectionFilter.OPPOSITE -> "Sentido contrario"
+                app.vela.ui.map.StopDirectionFilter.BOTH -> "Ambos sentidos"
+            }
+            val active = directionFilter != app.vela.ui.map.StopDirectionFilter.BOTH
+            Surface(
+                onClick = onCycleDirection,
+                shape = CircleShape,
+                color = if (active) MaterialTheme.colorScheme.primaryContainer else SheetPalette.row(dark),
+                contentColor = if (active) MaterialTheme.colorScheme.onPrimaryContainer else ink,
+                modifier = Modifier.dpadHighlight(CircleShape),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Sym.SwapVert, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Text(dirLabel, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
     }
     // The offline copy says WHEN it was seen: the routes and colors are still right, the times
     // are whatever they were then.

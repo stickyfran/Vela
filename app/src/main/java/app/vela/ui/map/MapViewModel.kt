@@ -118,6 +118,8 @@ data class LocalSuggestion(
     enum class Kind { RECENT_QUERY, RECENT_PLACE, SAVED_PLACE, CONTACT }
 }
 
+enum class StopDirectionFilter { THIS_DIRECTION, OPPOSITE, BOTH }
+
 data class MapUiState(
     val center: LatLng? = null,
     // Camera zoom requested by a deep link (geo:...?z=17); one-shot - any ordinary selection
@@ -290,6 +292,8 @@ data class MapUiState(
     val expectedBusId: String? = null,
     val liveTransitLastUpdatedEpochMs: Long = 0L,
     val isRefreshingTransit: Boolean = false,
+    val stopDirectionFilter: StopDirectionFilter = StopDirectionFilter.THIS_DIRECTION,
+    val stopHasDirectionInfo: Boolean = false,
     val directionsOpen: Boolean = false,
     val directionsReversed: Boolean = false, // route from the place back to you
     val directionsOrigin: Place? = null,     // custom "From" (null = your live location)
@@ -2640,10 +2644,22 @@ class MapViewModel @Inject constructor(
                 }.distinctBy { "${it.displayLine}_${it.id}_${it.interno}" }
 
                 if (!isActive || _state.value.selected?.id != ownerId) break
+                currentStopRawBuses = vehicles
+                val filterMode = _state.value.stopDirectionFilter
+                val filteredVehicles = if (filterMode == StopDirectionFilter.BOTH) {
+                    vehicles
+                } else {
+                    app.vela.core.data.transporteya.TransporteYaClient.filterBusesByDirection(
+                        vehicles = vehicles,
+                        sentidoByLine = currentStopSentidoByLine,
+                        stopBearings = currentStopBearings,
+                        wantOpposite = filterMode == StopDirectionFilter.OPPOSITE
+                    )
+                }
                 _state.update { st ->
                     if (st.selected?.id != ownerId || st.trackedBusLine != null) st
                     else st.copy(
-                        liveBuses = vehicles,
+                        liveBuses = filteredVehicles,
                         liveTransitLastUpdatedEpochMs = System.currentTimeMillis(),
                         isRefreshingTransit = false,
                         searching = false
@@ -12656,6 +12672,65 @@ class MapViewModel @Inject constructor(
 
     private var stopRoutesJob: kotlinx.coroutines.Job? = null
     private var stopBusesJob: kotlinx.coroutines.Job? = null
+    private var currentStopRichRoutes: List<Triple<String, List<app.vela.core.data.transporteya.TransporteYaClient.RouteSegment>, String>> = emptyList()
+    private var currentStopSentidoByLine: Map<String, Int> = emptyMap()
+    private var currentStopBearings: Map<String, Float> = emptyMap()
+    private var currentStopRawBuses: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition> = emptyList()
+
+    fun cycleStopDirectionFilter() {
+        val selId = _state.value.selected?.id ?: return
+        val next = when (_state.value.stopDirectionFilter) {
+            StopDirectionFilter.THIS_DIRECTION -> StopDirectionFilter.OPPOSITE
+            StopDirectionFilter.OPPOSITE -> StopDirectionFilter.BOTH
+            StopDirectionFilter.BOTH -> StopDirectionFilter.THIS_DIRECTION
+        }
+        applyStopDirectionFilter(selId, next)
+    }
+
+    private fun applyStopDirectionFilter(ownerId: String, filter: StopDirectionFilter) {
+        val allSegs = mutableListOf<List<app.vela.core.model.LatLng>>()
+        val allColors = mutableListOf<String>()
+        for ((lineNum, richSegs, color) in currentStopRichRoutes) {
+            val baseSentido = currentStopSentidoByLine[lineNum]
+            val targetSentido = when {
+                filter == StopDirectionFilter.BOTH -> null
+                baseSentido == null -> null
+                filter == StopDirectionFilter.OPPOSITE -> 1 - baseSentido
+                else -> baseSentido
+            }
+            val matching = if (targetSentido != null) {
+                richSegs.filter { it.sentido == targetSentido }.ifEmpty { richSegs }
+            } else {
+                richSegs
+            }
+            for (seg in matching) {
+                if (seg.points.size >= 2) {
+                    allSegs.add(seg.points)
+                    allColors.add(color)
+                }
+            }
+        }
+        val filteredBuses = if (filter == StopDirectionFilter.BOTH) {
+            currentStopRawBuses
+        } else {
+            app.vela.core.data.transporteya.TransporteYaClient.filterBusesByDirection(
+                vehicles = currentStopRawBuses,
+                sentidoByLine = currentStopSentidoByLine,
+                stopBearings = currentStopBearings,
+                wantOpposite = filter == StopDirectionFilter.OPPOSITE
+            )
+        }
+        _state.update { st ->
+            if (st.selected?.id != ownerId) st
+            else st.copy(
+                stopDirectionFilter = filter,
+                busRouteSegments = if (allSegs.isNotEmpty()) allSegs else st.busRouteSegments,
+                busRouteColor = allColors.firstOrNull() ?: st.busRouteColor,
+                busRouteSegmentColors = if (allColors.isNotEmpty()) allColors else st.busRouteSegmentColors,
+                liveBuses = if (st.trackedBusLine == null) filteredBuses else st.liveBuses,
+            )
+        }
+    }
 
     /** A tapped Transitous stop icon: open a lightweight place at the stop, immediately show its
      *  lines and draw their dotted route trajectories on the map, and fetch live departures. */
@@ -12698,6 +12773,10 @@ class MapViewModel @Inject constructor(
         reviewsJob?.cancel()
         stopRoutesJob?.cancel()
         stopBusesJob?.cancel()
+        currentStopRichRoutes = emptyList()
+        currentStopSentidoByLine = emptyMap()
+        currentStopBearings = stop.directionBearings
+        currentStopRawBuses = emptyList()
         _state.update {
             val clearPrevRoutes = it.trackedBusLine == null || it.trackedBusLine == "*"
             val clearPrevBuses = it.trackedBusLine == null
@@ -12710,6 +12789,8 @@ class MapViewModel @Inject constructor(
                 stopDepartures = initialBoard,
                 stopDeparturesLoading = true,
                 stopDeparturesFor = placeholder.id,
+                stopDirectionFilter = StopDirectionFilter.THIS_DIRECTION,
+                stopHasDirectionInfo = !stop.isSubte && !stop.isTren && stop.lineas.isNotEmpty(),
                 reviewsLoading = false,
                 reviewsFound = 0,
                 loadingDetails = false,
@@ -12744,29 +12825,39 @@ class MapViewModel @Inject constructor(
                             app.vela.core.data.transporteya.TransporteYaClient.getRoutePath(http, lineNum)
                         }.getOrNull()
                         val color = path?.colorHex ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(lineNum)
-                        (path?.segments ?: emptyList()) to color
+                        val resolvedSentido = if (path != null) {
+                            app.vela.core.data.transporteya.TransporteYaClient.resolveStopSentidoForLine(
+                                routePath = path,
+                                stopLat = stop.lat,
+                                stopLng = stop.lon,
+                                stopBearings = stop.directionBearings,
+                                cleanLine = lineNum
+                            )
+                        } else null
+                        Triple(lineNum, path?.richSegments ?: emptyList(), Pair(color, resolvedSentido))
                     }
                 }.awaitAll()
             }
-            val allSegments = mutableListOf<List<app.vela.core.model.LatLng>>()
-            val allColors = mutableListOf<String>()
-            for ((segs, color) in routes) {
-                for (seg in segs) {
-                    if (seg.size >= 2) {
-                        allSegments.add(seg)
-                        allColors.add(color)
-                    }
+            val richList = mutableListOf<Triple<String, List<app.vela.core.data.transporteya.TransporteYaClient.RouteSegment>, String>>()
+            val sentidoMap = mutableMapOf<String, Int>()
+            for ((lineNum, richSegs, meta) in routes) {
+                val (color, resolvedSentido) = meta
+                if (richSegs.isNotEmpty()) {
+                    richList.add(Triple(lineNum, richSegs, color))
+                }
+                if (resolvedSentido != null) {
+                    sentidoMap[lineNum] = resolvedSentido
                 }
             }
-            if (allSegments.isNotEmpty()) {
+            if (richList.isNotEmpty() && _state.value.selected?.id == placeholder.id) {
+                currentStopRichRoutes = richList
+                currentStopSentidoByLine = sentidoMap
+                val hasDir = sentidoMap.isNotEmpty() || stop.directionBearings.isNotEmpty()
                 _state.update { st ->
                     if (st.selected?.id != placeholder.id) st
-                    else st.copy(
-                        busRouteSegments = allSegments,
-                        busRouteColor = allColors.firstOrNull() ?: "#007AFF",
-                        busRouteSegmentColors = allColors
-                    )
+                    else st.copy(stopHasDirectionInfo = hasDir)
                 }
+                applyStopDirectionFilter(placeholder.id, _state.value.stopDirectionFilter)
             }
         }
 
