@@ -62,6 +62,12 @@ object Transitous {
         // The other stops and stations folded into this icon, each by its parent station's id or
         // its own (never on the wire - filled by stopIcons). Their boards merge into this one.
         val siblingIds: List<String> = emptyList(),
+        val lineas: List<String> = emptyList(),
+        val isSubte: Boolean = false,
+        val isTren: Boolean = false,
+        val isMajorHub: Boolean = false,
+        val lineName: String? = null,
+        val lineColorHex: String? = null,
     )
 
     @Serializable
@@ -99,7 +105,37 @@ object Transitous {
 
     /** All transit stops inside the bbox. Null on FAILURE (network/decode) vs empty on a clean
      *  "no stops here" - callers area-cache success only, like the traffic-controls layer. */
-    fun stopsInBox(http: OkHttpClient, south: Double, west: Double, north: Double, east: Double): List<MapStop>? {
+    fun stopsInBox(
+        http: OkHttpClient,
+        south: Double,
+        west: Double,
+        north: Double,
+        east: Double,
+        includeSubteTren: Boolean = true,
+        includeBus: Boolean = true
+    ): List<MapStop>? {
+        if (!includeSubteTren && !includeBus) return emptyList()
+        if (app.vela.core.data.transporteya.TransporteYaClient.isInCoverage((south + north) / 2.0, (west + east) / 2.0)) {
+            val subteTren = if (includeSubteTren) {
+                app.vela.core.data.transporteya.TransporteYaClient.getSubteTrenStopsInBox(http, south, west, north, east)
+            } else emptyList()
+            val busStops = if (includeBus) {
+                val tyStops = app.vela.core.data.transporteya.TransporteYaClient.getStopsInBox(http, south, west, north, east)
+                tyStops.map {
+                    MapStop(
+                        name = it.nombre,
+                        stopId = it.id,
+                        lat = it.latitud,
+                        lon = it.longitud,
+                        lineas = it.resolvedLines()
+                    )
+                }
+            } else emptyList()
+            if (subteTren.isNotEmpty() || busStops.isNotEmpty()) {
+                return subteTren + busStops
+            }
+        }
+        if (!includeBus) return emptyList()
         val body = get(http, "${base()}/api/v1/map/stops?min=$south,$west&max=$north,$east") ?: return null
         return runCatching { json.decodeFromString<List<MapStop>>(body) }.getOrNull()
     }
@@ -726,6 +762,11 @@ object Transitous {
      *  service answers for them, the stops it links to them included. A stop with no metro or train
      *  mode shows its own departures only ([ownTimes]). */
     fun boardFor(http: OkHttpClient, stop: MapStop, timeEpochSec: Long? = null): StopDepartures? {
+        // En Argentina / AMBA, intentar primero obtener los arribos en tiempo real con Transporte YA
+        if (timeEpochSec == null && app.vela.core.data.transporteya.TransporteYaClient.isInCoverage(stop.lat, stop.lon)) {
+            val tyBoard = app.vela.core.data.transporteya.TransporteYaClient.getStopDepartures(http, stop.stopId, stop.name, stop.siblingIds)
+            if (tyBoard != null && tyBoard.lines.isNotEmpty()) return tyBoard
+        }
         val ids = boardIds(stop)
         val all = timesFor(http, ids, timeEpochSec)
         val times = (if (isStation(stop)) all else ownTimes(all, ids)).ifEmpty { return null }
@@ -846,11 +887,69 @@ object Transitous {
         return iconOf(group, complex)
     }
 
+    fun board(http: OkHttpClient, lat: Double, lng: Double, timeEpochSec: Long? = null): StopDepartures? {
+        if (timeEpochSec == null && app.vela.core.data.transporteya.TransporteYaClient.isInCoverage(lat, lng)) {
+            val nearest = app.vela.core.data.transporteya.TransporteYaClient.findNearestStop(http, lat, lng)
+            if (nearest != null) {
+                val tyBoard = app.vela.core.data.transporteya.TransporteYaClient.getStopDepartures(http, nearest.id, nearest.nombre)
+                if (tyBoard != null && tyBoard.lines.isNotEmpty()) return tyBoard
+            }
+        }
+        val stops = stopsNear(http, lat, lng)
+        if (stops.isEmpty()) return null
+        // Prefer the nearest stop's PARENT station (aggregates every bay), and fold in any
+        // same-named sibling nearby - the two curbs of a directional pair - so one board carries
+        // both directions, told apart by their headsigns (Google's treatment).
+        val nearest = stops.first()
+        val key = stopKey(nearest.name)
+        val ids = stops
+            .filter { (stopKey(it.name) == key && distM(nearest.lat, nearest.lon, it.lat, it.lon) < PAIR_MERGE_M) ||
+                distM(nearest.lat, nearest.lon, it.lat, it.lon) < COLOCATED_M }
+            .map { it.parentId ?: it.stopId }
+            .distinct()
+        val times = timesFor(http, ids, timeEpochSec).ifEmpty { return null }
+        return buildBoard(times, stationName = nearest.name)
+    }
+    }
+
     /** A metro, subway or train stop: the kind of station a same-name bus stop stays apart from. */
     internal fun railStation(stop: MapStop): Boolean = stop.modes.any { it == "SUBWAY" || it == "METRO" || kindOf(it) == Kind.TRAIN }
 
     /** Whether a metro or a train calls at [stop]. */
     fun isStation(stop: MapStop): Boolean = stop.modes.any { kindOf(it).let { k -> k == Kind.METRO || k == Kind.TRAIN } }
+
+    /** [stops] with those sharing a [key] within [radiusM] of each other folded into one. */
+    private fun foldNear(stops: List<MapStop>, radiusM: Double, key: (MapStop) -> String): List<MapStop> =
+        stops.groupBy(key).flatMap { (_, group) ->
+            if (group.size < 2) return@flatMap group
+            val isBus = group.firstOrNull()?.let { !it.isSubte && !it.isTren } ?: true
+            val effectiveRadius = if (isBus) 30.0 else radiusM
+            val clusters = mutableListOf<MutableList<MapStop>>()
+            for (st in group) {
+                val home = clusters.firstOrNull { cl ->
+                    cl.any { distM(it.lat, it.lon, st.lat, st.lon) < effectiveRadius }
+                }
+                if (home != null) home.add(st) else clusters.add(mutableListOf(st))
+            }
+            clusters.map { cl ->
+                if (cl.size == 1) cl.first()
+                else cl.first().copy(
+                    name = displayName(cl.map { it.name }),
+                    lat = cl.sumOf { it.lat } / cl.size,
+                    lon = cl.sumOf { it.lon } / cl.size,
+                    siblingIds = (cl.drop(1).map { it.stopId } + cl.flatMap { it.siblingIds }).distinct(),
+                    modes = cl.flatMap { it.modes }.distinct(),
+                    lineas = cl.flatMap { it.lineas }.distinct(),
+                )
+            }
+        }
+
+    /** [stopKey] without the words that only say it is a station ("Underground Station"). */
+    fun stationKey(name: String): String =
+        stopKey(name).split('|').map { part -> part.split(' ').filter { it !in STATION_WORDS }.joinToString(" ") }
+            .filter { it.isNotEmpty() }.sorted().joinToString("|")
+
+    private val STATION_WORDS = setOf("station", "stn", "underground", "tube", "metro", "subway", "railway", "rail", "train")
 
     /**
      * One map icon per stop or station, from the stops of a `map/stops` reply (SPEC 8, Stops and

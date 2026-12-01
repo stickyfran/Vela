@@ -6,6 +6,7 @@ import android.content.Context
 import app.vela.R
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.isActive
 import app.vela.core.config.CalibrationStore
 import app.vela.core.config.Notice
 import app.vela.core.data.CalibrationNeededException
@@ -48,6 +49,8 @@ import app.vela.voice.VoiceInstaller
 import app.vela.service.NavigationService
 import app.vela.core.model.TransitItinerary
 import app.vela.core.model.TransitStep
+import app.vela.core.model.TransitLine
+import app.vela.core.model.TransitStopTime
 import app.vela.web.WebDirectionsFetcher
 import app.vela.web.WebPhotoFetcher
 import app.vela.web.WebReviewsFetcher
@@ -56,6 +59,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -274,6 +278,18 @@ data class MapUiState(
     val transitLines: List<app.vela.core.data.transit.Transitous.MapLine> = emptyList(),
     // Docked bike-share stations around the view (Transitous rentals), while "Bike share" is on.
     val bikeStations: List<app.vela.core.data.transit.Transitous.BikeStation> = emptyList(),
+    val isTransitActive: Boolean = false,
+    val tyTransitLines: List<app.vela.core.data.transporteya.TransporteYaClient.TransitNetworkLine> = emptyList(),
+    // Colectivos en tiempo real (Transporte YA)
+    val liveBuses: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition> = emptyList(),
+    val trackedBusLine: String? = null,
+    val busRouteSegments: List<List<app.vela.core.model.LatLng>> = emptyList(),
+    val busRouteColor: String? = null,
+    val busRouteSegmentColors: List<String> = emptyList(),
+    val expectedBusTrace: List<app.vela.core.model.LatLng> = emptyList(),
+    val expectedBusId: String? = null,
+    val liveTransitLastUpdatedEpochMs: Long = 0L,
+    val isRefreshingTransit: Boolean = false,
     val directionsOpen: Boolean = false,
     val directionsReversed: Boolean = false, // route from the place back to you
     val directionsOrigin: Place? = null,     // custom "From" (null = your live location)
@@ -1807,7 +1823,21 @@ class MapViewModel @Inject constructor(
                 val localPlaces = _state.value.localSuggestions.mapNotNull { it.place }
                 val localNameLoc = localPlaces.map { nameLocKey(it) }.toHashSet()
                 val localFids = localPlaces.mapNotNull { it.featureId }.toHashSet()
-                val deduped = (addrLead + ranked).filterNot {
+                val isBusQuery = isDirectBusLineQuery(term) ||
+                    listOf("linea", "línea", "colectivo", "bondi", "bus").any { term.startsWith(it, ignoreCase = true) }
+                val tyLines = if (isBusQuery) {
+                    runCatching { app.vela.core.data.transporteya.TransporteYaClient.searchLines(http, term) }.getOrDefault(emptyList())
+                } else emptyList()
+                val tyPlaces = tyLines.map { lineNum ->
+                    Place(
+                        id = "transporte_ya:line:$lineNum",
+                        name = "Línea $lineNum",
+                        category = "Colectivo",
+                        address = "Transporte YA · Colectivos en tiempo real",
+                        location = near ?: LatLng(-34.6037, -58.3816)
+                    )
+                }
+                val deduped = (tyPlaces + addrLead + ranked).filterNot {
                     nameLocKey(it) in localNameLoc || (it.featureId != null && it.featureId in localFids)
                 }
                 _state.update { it.copy(suggestions = deduped.take(8), querySuggestions = emptyList()) }
@@ -2467,8 +2497,279 @@ class MapViewModel @Inject constructor(
     fun search() {
         val q = _state.value.query.trim()
         val near = plausibleBias(mapCenter) ?: plausibleBias(_state.value.myLocation)
+        
+        // Detección de búsqueda directa de colectivos / bondis (Transporte YA)
+        if (handleTransporteYaSearch(q)) return
+        
         if (handleQueryIntent(q, near)) return
         runSearch(q, near, kindOpenNow = true)
+    }
+
+    private var busPollingJob: Job? = null
+
+    private fun isDirectBusLineQuery(q: String): Boolean {
+        val trimmed = q.trim().lowercase()
+        if (trimmed.isEmpty()) return false
+        val prefixes = listOf("linea ", "línea ", "colectivo ", "bondi ", "bus ")
+        for (p in prefixes) {
+            if (trimmed.startsWith(p)) {
+                val rest = trimmed.removePrefix(p).trim()
+                if (rest.matches(Regex("""^\d{1,4}\s*[a-zA-Z]?$"""))) return true
+            }
+        }
+        return trimmed.matches(Regex("""^\d{1,4}\s*[a-zA-Z]?$"""))
+    }
+
+    /** Maneja búsquedas explícitas como "colectivo 152", "linea 60", "bondi 12" o mapa completo ("colectivos") */
+    private fun handleTransporteYaSearch(query: String): Boolean {
+        val trimmed = query.trim().lowercase(java.util.Locale.ROOT)
+        if (trimmed == "colectivos" || trimmed == "mapa de colectivos" || trimmed == "mapa colectivos" ||
+            trimmed == "todos los colectivos" || trimmed == "bondis" || trimmed == "colectivo" || trimmed == "buses"
+        ) {
+            _state.update { it.copy(searching = true, suggestions = emptyList(), localSuggestions = emptyList()) }
+            trackAllBuses()
+            return true
+        }
+        if (!isDirectBusLineQuery(query)) return false
+        val linea = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(query)
+        if (linea.isEmpty()) return false
+
+        _state.update { it.copy(searching = true, suggestions = emptyList(), localSuggestions = emptyList()) }
+        trackBusLine(linea, autoCenter = true)
+        return true
+    }
+
+    fun trackAllBuses() {
+        busPollingJob?.cancel()
+        stopBusesJob?.cancel()
+        transitStopsBox = null
+        _state.update {
+            it.copy(
+                trackedBusLine = "*",
+                liveBuses = emptyList(),
+                busRouteSegments = emptyList(),
+                busRouteColor = null,
+                busRouteSegmentColors = emptyList(),
+                expectedBusTrace = emptyList(),
+                expectedBusId = null,
+                searching = true
+            )
+        }
+        busPollingJob = viewModelScope.launch {
+            val vpNow = viewport
+            if (vpNow != null && _state.value.liveBuses.isEmpty()) {
+                val quick = withContext(Dispatchers.IO) {
+                    app.vela.core.data.transporteya.TransporteYaClient.getLiveBusesInViewport(
+                        http, north = vpNow[2], south = vpNow[0], east = vpNow[3], west = vpNow[1], zoom = 14.0
+                    )
+                }
+                if (isActive && _state.value.trackedBusLine == "*" && quick.isNotEmpty()) {
+                    _state.update { st ->
+                        if (st.trackedBusLine != "*") st
+                        else st.copy(
+                            liveBuses = quick,
+                            liveTransitLastUpdatedEpochMs = System.currentTimeMillis(),
+                            searching = false
+                        )
+                    }
+                }
+            }
+            while (isActive) {
+                if (_state.value.trackedBusLine != "*") break
+                val vehicles = withContext(Dispatchers.IO) {
+                    app.vela.core.data.transporteya.TransporteYaClient.getAllLiveBuses(http)
+                }
+                if (!isActive || _state.value.trackedBusLine != "*") break
+                _state.update { st ->
+                    if (st.trackedBusLine != "*") st
+                    else st.copy(
+                        liveBuses = vehicles,
+                        liveTransitLastUpdatedEpochMs = System.currentTimeMillis(),
+                        isRefreshingTransit = false,
+                        searching = false
+                    )
+                }
+                delay(12000) // refresco automático cada 12 segundos
+            }
+        }
+    }
+
+    fun refreshLiveTransit() {
+        val line = _state.value.trackedBusLine
+        if (line != null) {
+            _state.update { it.copy(isRefreshingTransit = true) }
+            if (line == "*") {
+                trackAllBuses()
+            } else {
+                trackBusLine(line, autoCenter = false)
+            }
+            return
+        }
+        val sel = _state.value.selected
+        val stopLines = _state.value.stopDepartures?.lines?.mapNotNull { it.label } ?: emptyList()
+        if (sel != null && stopLines.isNotEmpty()) {
+            _state.update { it.copy(isRefreshingTransit = true) }
+            pollStopLiveBuses(sel.id, stopLines)
+        }
+    }
+
+    private fun pollStopLiveBuses(ownerId: String, rawLines: List<String>) {
+        if (_state.value.trackedBusLine != null && _state.value.trackedBusLine != "*") return
+        val distinctBaseLines = rawLines
+            .map { app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(it) }
+            .filter { it.isNotBlank() && it.any { c -> c.isDigit() } }
+            .distinct()
+            .take(8)
+        if (distinctBaseLines.isEmpty()) return
+        stopBusesJob?.cancel()
+        stopBusesJob = viewModelScope.launch {
+            while (isActive) {
+                if (_state.value.selected?.id != ownerId || (_state.value.trackedBusLine != null && _state.value.trackedBusLine != "*")) break
+                if (_state.value.trackedBusLine == "*") {
+                    delay(12_000)
+                    continue
+                }
+                val vehicles = coroutineScope {
+                    distinctBaseLines.map { lineNum ->
+                        async(Dispatchers.IO) {
+                            runCatching {
+                                app.vela.core.data.transporteya.TransporteYaClient.getVehiclePositions(http, lineNum)
+                            }.getOrDefault(emptyList())
+                        }
+                    }.awaitAll().flatten()
+                }.distinctBy { "${it.displayLine}_${it.id}_${it.interno}" }
+
+                if (!isActive || _state.value.selected?.id != ownerId) break
+                _state.update { st ->
+                    if (st.selected?.id != ownerId || st.trackedBusLine != null) st
+                    else st.copy(
+                        liveBuses = vehicles,
+                        liveTransitLastUpdatedEpochMs = System.currentTimeMillis(),
+                        isRefreshingTransit = false,
+                        searching = false
+                    )
+                }
+                delay(12_000)
+            }
+        }
+    }
+
+    fun onBusTap(linea: String) {
+        if (linea.isBlank()) return
+        val clean = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(linea)
+        viewModelScope.launch {
+            val route = withContext(Dispatchers.IO) {
+                app.vela.core.data.transporteya.TransporteYaClient.getRoutePath(http, clean)
+            }
+            val color = app.vela.core.data.transporteya.TransporteYaClient.getLineColor(clean)
+            _state.update {
+                it.copy(
+                    busRouteSegments = route.segments,
+                    busRouteColor = color,
+                    busRouteSegmentColors = emptyList()
+                )
+            }
+        }
+    }
+
+    fun clearTrackedBusLine() {
+        busPollingJob?.cancel()
+        stopBusesJob?.cancel()
+        transitStopsBox = null
+        _state.update {
+            it.copy(
+                trackedBusLine = null,
+                liveBuses = emptyList(),
+                busRouteSegments = emptyList(),
+                busRouteColor = null,
+                busRouteSegmentColors = emptyList(),
+                expectedBusTrace = emptyList(),
+                expectedBusId = null
+            )
+        }
+    }
+
+    fun trackBusLine(
+        linea: String,
+        autoCenter: Boolean = true,
+        stopLocation: LatLng? = null,
+        targetVehicleId: String? = null
+    ) {
+        val clean = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(linea)
+        busPollingJob?.cancel()
+        stopBusesJob?.cancel()
+        _state.update {
+            it.copy(
+                trackedBusLine = clean,
+                liveBuses = emptyList(),
+                busRouteSegments = emptyList(),
+                busRouteSegmentColors = emptyList(),
+                expectedBusTrace = emptyList(),
+                expectedBusId = null
+            )
+        }
+        busPollingJob = viewModelScope.launch {
+            // 1. Obtener recorrido oficial trazado en el mapa
+            val routePath = withContext(Dispatchers.IO) {
+                app.vela.core.data.transporteya.TransporteYaClient.getRoutePath(http, clean)
+            }
+            _state.update { st ->
+                st.copy(
+                    busRouteSegments = routePath.segments,
+                    busRouteColor = routePath.colorHex ?: "#007AFF",
+                    busRouteSegmentColors = emptyList()
+                )
+            }
+            var hasCentered = false
+            // 2. Loop de actualización en tiempo real de vehículos
+            while (true) {
+                val vehicles = withContext(Dispatchers.IO) {
+                    app.vela.core.data.transporteya.TransporteYaClient.getVehiclePositions(http, clean)
+                }
+
+                var trace: List<LatLng> = emptyList()
+                var expectedId: String? = null
+
+                if (stopLocation != null && vehicles.isNotEmpty()) {
+                    val target = app.vela.core.data.transporteya.TransporteYaClient.findApproachingVehicle(
+                        vehicles,
+                        stopLocation,
+                        targetVehicleId
+                    )
+                    if (target != null) {
+                        expectedId = target.id
+                        val vehLoc = LatLng(target.latitude, target.longitude)
+                        val history = target.recorrido_realizado?.posiciones?.map { LatLng(it.latitud, it.longitud) }
+                        trace = app.vela.core.data.transporteya.TransporteYaClient.computeTraceToStop(
+                            vehLoc,
+                            stopLocation,
+                            routePath.segments,
+                            history
+                        )
+                    }
+                }
+
+                _state.update { st ->
+                    st.copy(
+                        liveBuses = vehicles,
+                        expectedBusTrace = trace,
+                        expectedBusId = expectedId,
+                        liveTransitLastUpdatedEpochMs = System.currentTimeMillis(),
+                        isRefreshingTransit = false,
+                        searching = false
+                    )
+                }
+                if (!hasCentered && autoCenter) {
+                    val firstVeh = vehicles.firstOrNull()?.let { LatLng(it.latitude, it.longitude) }
+                    val firstPt = firstVeh ?: routePath.segments.firstOrNull()?.firstOrNull()
+                    if (firstPt != null) {
+                        _state.update { it.copy(center = firstPt, centerZoom = 14.5) }
+                        hasCentered = true
+                    }
+                }
+                delay(12000) // refresco cada 12s
+            }
+        }
     }
 
     // ---- Query intents (discussion #365, 2026-09-13) ------------------------------------------
@@ -3395,6 +3696,7 @@ class MapViewModel @Inject constructor(
                 }
                 return@launch
             }
+            val isTransitQuery = q.equals("Transit station", ignoreCase = true) || q.equals("Transporte", ignoreCase = true) || isTransitCategory(q)
             try {
                 // Widen the request to the REAL viewport: the pb template bakes a ~25 km span, so
                 // a zoomed-out search only ever covered a city-sized window however far you could
@@ -3406,16 +3708,51 @@ class MapViewModel @Inject constructor(
                 // miles off then lost to one of the same name in another state (issue #638).
                 val isAddress = app.vela.core.util.AddressQuery.parse(q) != null
                 val spanM = if (isAddress) maxOf(viewSpanM ?: 0.0, ADDRESS_SEARCH_SPAN_M) else viewSpanM
+                val searchQuery = if (isTransitQuery) "Subway station OR Train station" else q
+                // Without Google the online answer is Photon (OSM names and addresses, no
+                // categories), so the downloaded places the map draws (Overture, AllThePlaces,
+                // OSM) and the place packs are searched too and lead: "Restaurants" with Google
+                // off used to return whatever Photon matched by name (issue #626).
+                // A CATEGORY search without Google is answered by Vela's data alone when it has
+                // anything; Photon is asked only for names and addresses, or when Vela has nothing.
+                // Without Google, over a wide view, a top hit NAMED exactly what was typed opens on
+                // its own, as Google's does ("eiffel tower" from the whole world goes to Paris,
+                // issue #652) instead of framing pins on three continents.
                 var landmarkTop: Place? = null
-                // Google refusing search (`SearchRefusal`: HTTP 429, its sorry page, its consent
-                // wall), now or a moment ago: the open search answers, as with Google off, and a
-                // card says why. The Open now wording means nothing to it: it gets the plain words.
-                var refused = false
-                val google = if (app.vela.ui.GoogleFree.on.value) null else try {
-                    unlessLinkDown { dataSource.search(q, near, spanM, rankFrom = rankBias(near)) }
-                } catch (e: app.vela.core.data.google.GoogleRefusedException) {
-                    refused = true
-                    null
+                val res = if (!app.vela.ui.GoogleFree.on.value) dataSource.search(searchQuery, near, spanM, rankFrom = rankBias(near))
+                else {
+                    val t0 = System.currentTimeMillis()
+                    val local = googleFreeLocal(searchQuery, near)
+                    val localMs = System.currentTimeMillis() - t0
+                    // A NAME that Vela's own data finds near the view is answered from it alone
+                    // (issue #647): the open geocoder is two requests to a public server, took
+                    // most of ten seconds, and its hits for the same name in other towns made
+                    // the map fly out from the one on screen. It is still asked when nothing
+                    // near matches, and for addresses, which it knows better.
+                    // "Near" is capped at a city (issue #652): from a whole-world view every hit was
+                    // "inside the view", so any business named for the Eiffel Tower answered alone
+                    // and the open geocoder, which knows the real one, was never asked.
+                    val nearM = maxOf(viewSpanM ?: 0.0, GOOGLE_FREE_NEAR_M).coerceAtMost(GOOGLE_FREE_NEAR_CAP_M)
+                    val wideView = (viewSpanM ?: 0.0) > GOOGLE_FREE_WIDE_M
+                    val localNear = if (near == null) 0 else local.count { it.location.distanceTo(near) <= nearM }
+                    val category = app.vela.core.data.OfflineRank.isCategoryQuery(searchQuery)
+                    val alone = local.isNotEmpty() && (category || (!isAddress && localNear > 0))
+                    android.util.Log.i("VelaSearch", "without google: own data ${local.size} hit(s), ${localNear} near, in $localMs ms; open geocoder ${if (alone) "not asked" else "asked"}")
+                    if (alone) app.vela.core.model.SearchResult(searchQuery, local)
+                    else dataSource.search(searchQuery, near, spanM, rankFrom = rankBias(near)).let { r ->
+                        val open = r.places.filterNot { p ->
+                            local.any { l -> l.name.equals(p.name, ignoreCase = true) && l.location.distanceTo(p.location) < 120.0 }
+                        }
+                        // Zoomed out, the geocoder's ranking (fame, importance) leads: a landmark is
+                        // what a name typed over a continent means. Close in, Vela's own places lead.
+                        // Over a wide view Vela's own hits are matches near the PHONE, not the place
+                        // meant; only those carrying every typed word stay, five at most.
+                        val words = searchQuery.lowercase().split(Regex("\\W+")).filter { it.length > 1 }
+                        val localWide = local.filter { l -> words.all { w -> l.name.lowercase().contains(w) } }.take(5)
+                        fun norm(s: String) = s.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+                        if (wideView && !category) open.firstOrNull()?.takeIf { norm(it.name) == norm(searchQuery) }?.let { landmarkTop = it }
+                        r.copy(places = if (wideView && !category) open + localWide else local + open)
+                    }
                 }
                 val plain = if (refused) openNowBase?.takeIf { it != q } else null
                 if (plain != null || (refused && soonFor != null)) { openNowBase = null; _state.update { it.copy(openNowAuto = null) } }
@@ -3511,18 +3848,23 @@ class MapViewModel @Inject constructor(
                     val shownPlaces = app.vela.core.search.AreaNarrow.inView(res.places, viewBox)
                     val shownExtra = if (viewBox == null) ambientExtra else app.vela.core.search.AreaNarrow.inView(ambientExtra, viewBox).takeIf { shownPlaces.size < res.places.size || it.size < ambientExtra.size } ?: ambientExtra
                     if (viewBox != null) android.util.Log.i("VelaSearch", "this area: ${shownPlaces.size} of ${res.places.size} result(s) are in the view")
-                    val google = addressFirst(geocoded, shownPlaces, near, ::carries)
-                    val listed = localAddrs + google + shownExtra + (if (viewBox == null) unlocatedShown else emptyList())
-                    // "Include places opening soon": Google's open now answer joins when too few pass,
-                    // inside the view this search was narrowed to, ranked as this answer was.
-                    soonAsked = null
-                    narrowedTo = viewBox
-                    val soon = if (soonFor != null && !refused) openSoonJoin(q, near, spanM, listed, spread = app.vela.core.search.SearchKind.isKindQuery(q)) { extra ->
-                        localAddrs + app.vela.core.search.OpenSoon.join(google, extra, viewBox, rank = !res.nameOrder, after = shownExtra)
-                    } else null
-                    if (soon != null && soon.kept == 0) {
-                        android.widget.Toast.makeText(appContext, R.string.search_open_now_none, android.widget.Toast.LENGTH_LONG).show()
-                    }
+                    val rawPlaces = localAddrs + addressFirst(geocoded, shownPlaces, near, ::carries) + shownExtra
+                    val placesToUse = if (isTransitQuery) {
+                        rawPlaces.filter { p ->
+                            val cat = p.category?.lowercase() ?: ""
+                            val name = p.name.lowercase()
+                            val isBus = cat.contains("bus") || cat.contains("colectivo") || name.contains("colectivo") || name.contains("parada")
+                            val isRailOrSubway = cat.contains("station") || cat.contains("estación") || cat.contains("estacion") ||
+                                cat.contains("subway") || cat.contains("metro") || cat.contains("subte") ||
+                                cat.contains("train") || cat.contains("tren") || cat.contains("rail") ||
+                                cat.contains("ferrocarril") || cat.contains("tram") || cat.contains("tranvía") ||
+                                name.contains("estación") || name.contains("estacion") || name.contains("subte") ||
+                                name.contains("ferrocarril") || name.contains("mitre") || name.contains("roca") ||
+                                name.contains("sarmiento") || name.contains("san martín") || name.contains("belgrano") ||
+                                name.contains("urquiza")
+                            !isBus && isRailOrSubway
+                        }
+                    } else rawPlaces
                     _state.update {
                         // Keep the directions DESTINATION (held in `selected`) while picking an origin/stop —
                         // else typing the origin query wiped the "To" and the panel showed an empty
@@ -3532,10 +3874,7 @@ class MapViewModel @Inject constructor(
                         // `offline` latched until relaunch; seen on-device 2026-07-09).
                         it.copy(
                             // Rows that ARE the typed address come nearest-first, ahead of everything else.
-                            results = shownFromYou(it, soon?.places ?: listed), selected = if (it.pickingOrigin || it.pickingDest || it.pickingStop) it.selected else null, status = null, searching = false, offline = false,
-                            // The chip opens on unless nothing at all is open or opening soon.
-                            // The mark was set as the search started; a chip turned off meanwhile stays off.
-                            openNowAuto = if (soon == null) it.openNowAuto else it.openNowAuto.takeIf { soon.kept > 0 },
+                            results = shownFromYou(it, placesToUse), selected = if (it.pickingOrigin || it.pickingDest || it.pickingStop) it.selected else null, status = null, searching = false, offline = false,
                             // Three full pages back = the window holds more; offer the next three.
                             resultsMoreQuery = if (!refused && (asked.places.size >= 40 || res.focus != null)) q else null, resultsLoadingMore = false,
                             resultsBranches = res.focus != null, resultsBranchesLoaded = false,
@@ -3577,10 +3916,7 @@ class MapViewModel @Inject constructor(
                         if (offline.isNotEmpty())
                             it.copy(results = shownFromYou(it, offline), selected = if (it.pickingOrigin || it.pickingDest || it.pickingStop) it.selected else null, status = null, searching = false, offline = false)
                         else
-                            it.copy(
-                                results = emptyList(), selected = if (it.pickingOrigin || it.pickingDest || it.pickingStop) it.selected else null, searching = false, offline = false,
-                                status = appContext.getString(if (refused) R.string.mapvm_google_refused_none else R.string.mapvm_no_results, plain ?: q),
-                            )
+                            it.copy(results = emptyList(), selected = if (it.pickingOrigin || it.pickingDest || it.pickingStop) it.selected else null, status = if (isTransitQuery) null else appContext.getString(R.string.mapvm_no_results, q), searching = false, offline = false)
                     }
                     if (refused && offline.isNotEmpty()) showStatus(appContext.getString(R.string.mapvm_google_refused_open))
                 }
@@ -3603,10 +3939,10 @@ class MapViewModel @Inject constructor(
                     val haveArea = withContext(Dispatchers.IO) {
                         runCatching { offlinePoiStore.count() > 0 || addressStore.count() > 0 || addressStore.streetCount() > 0 }.getOrDefault(false)
                     }
-                    val msg = if (haveArea) appContext.getString(R.string.mapvm_offline_no_match, q) else appContext.getString(R.string.mapvm_offline_no_data)
-                    _state.update { it.copy(status = msg, statusVoiceAction = false, statusOpensTtsSettings = false, statusVoiceDownloadId = null, searching = false) }
+                    val msg = if (isTransitQuery) null else if (haveArea) appContext.getString(R.string.mapvm_offline_no_match, q) else appContext.getString(R.string.mapvm_offline_no_data)
+                    _state.update { it.copy(status = msg, searching = false) }
                 } else {
-                    _state.update { it.copy(status = appContext.getString(R.string.mapvm_search_failed_reason, e.message), statusVoiceAction = false, statusOpensTtsSettings = false, statusVoiceDownloadId = null, searching = false) }
+                    _state.update { it.copy(status = if (isTransitQuery) null else appContext.getString(R.string.mapvm_search_failed_reason, e.message), searching = false) }
                 }
             }
         }
@@ -4224,10 +4560,14 @@ class MapViewModel @Inject constructor(
         }
     }
 
-    /** Open [p]. [lookup] false opens it as it is, asking nothing about it (Home and Work). [frame]
-     *  aims the camera there in place of [p]'s point and `Place.areaZoom` (an area a search opens
-     *  on its own, `OpenFarName.frame`). */
-    fun selectPlace(p: Place, lookup: Boolean = true, frame: app.vela.core.search.OpenFarName.Frame? = null) {
+    /** Open [p]. [lookup] false opens it as it is, asking nothing about it (Home and Work). */
+    fun selectPlace(p: Place, lookup: Boolean = true) {
+        if (p.id.startsWith("transporte_ya:line:")) {
+            val linea = p.id.removePrefix("transporte_ya:line:")
+            _state.update { it.copy(query = p.name, suggestions = emptyList(), localSuggestions = emptyList()) }
+            trackBusLine(linea, autoCenter = true)
+            return
+        }
         // A custom map's planned route, picked from the list: its line's own sheet.
         if (p.id.startsWith(ROUTE_ROW_ID)) {
             shapeForRow(p)?.let { openShape(it, p.location); _state.update { s -> s.copy(center = p.location) } }
@@ -4292,6 +4632,7 @@ class MapViewModel @Inject constructor(
                 directionsOpen = false, routes = emptyList(), activeRoute = null,
                 transit = emptyList(), transitLoading = false, showSteps = false,
                 stopDepartures = null, stopDeparturesLoading = false, stopDeparturesFor = null,
+                expectedBusTrace = emptyList(), expectedBusId = null,
             )
         }
         if (lookup) {
@@ -4490,11 +4831,15 @@ class MapViewModel @Inject constructor(
 
     /** Keep a Transitous board fresh while its sheet is open: re-query the open feed every 30 s
      *  (one small JSON call, same cadence as the countdown clock) and swap the board in place.
-     *  It asks for the very [stop] the first board came from, so a station keeps every line its
-     *  board opened with. Ends itself the moment the selection changes. Google-page boards are NOT
-     *  refreshed - that path is a full WebView load, and its realtime drift is the price of the
-     *  fallback. */
-    private fun startBoardRefresh(selId: String, stop: app.vela.core.data.transit.Transitous.MapStop) {
+     *  Ends itself the moment the selection changes. Google-page boards are NOT refreshed - that
+     *  path is a full WebView load, and its realtime drift is the price of the fallback. */
+    private fun startBoardRefresh(
+        selId: String,
+        lat: Double,
+        lng: Double,
+        knownStop: app.vela.core.data.transit.Transitous.MapStop? = null,
+        fallbackLines: List<app.vela.core.model.StopDepartureLine> = emptyList()
+    ) {
         boardRefreshJob?.cancel()
         boardRefreshJob = viewModelScope.launch {
             while (true) {
@@ -4505,12 +4850,27 @@ class MapViewModel @Inject constructor(
                 app.vela.ui.AppVisibility.foreground.first { it }
                 if (_state.value.selected?.id != selId) return@launch
                 val fresh = withContext(Dispatchers.IO) {
-                    runCatching { app.vela.core.data.transit.Transitous.boardFor(http, stop, app.vela.ui.DemoClock.epochSec()) }.getOrNull()
+                    runCatching {
+                        if (knownStop != null) app.vela.core.data.transit.Transitous.boardFor(http, knownStop, app.vela.ui.DemoClock.epochSec())
+                        else app.vela.core.data.transit.Transitous.board(http, lat, lng, app.vela.ui.DemoClock.epochSec())
+                    }.getOrNull()
                 }
                 android.util.Log.i("VelaDepartures", "refresh lines=${fresh?.lines?.size ?: -1} ids=${app.vela.core.data.transit.Transitous.boardIds(stop).size}")
                 if (fresh != null && fresh.lines.isNotEmpty()) {
+                    val merged = if (fallbackLines.isNotEmpty()) {
+                        val freshCleanSet = fresh.lines.mapNotNull { l ->
+                            l.label?.let { app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(it).lowercase() }
+                        }.toSet()
+                        val freshExactSet = fresh.lines.mapNotNull { it.label?.trim()?.lowercase() }.toSet()
+                        val missing = fallbackLines.filter { fb ->
+                            val fbExact = fb.label?.trim()?.lowercase() ?: ""
+                            val fbClean = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(fbExact).lowercase()
+                            fbExact !in freshExactSet && fbClean !in freshCleanSet
+                        }
+                        fresh.copy(lines = fresh.lines + missing)
+                    } else fresh
                     _state.update { st ->
-                        if (st.selected?.id == selId) st.copy(stopDepartures = fresh, stopDeparturesFor = selId) else st
+                        if (st.selected?.id == selId) st.copy(stopDepartures = merged, stopDeparturesFor = selId) else st
                     }
                 }
             }
@@ -4523,7 +4883,8 @@ class MapViewModel @Inject constructor(
         val cat = p.category ?: ""
         val isTransit = isTransitCategory(cat)
         val isIntersection = cat.contains("intersection", ignoreCase = true)
-        if (!isTransit && !isIntersection) return
+        val inTY = app.vela.core.data.transporteya.TransporteYaClient.isInCoverage(p.location.lat, p.location.lng)
+        if (!isTransit && !isIntersection && !inTY) return
         if (offlineNow()) { showCachedBoard(p); return }
         // A place with no Google listing (an open-data stop, any tap with Google off) still gets its
         // board: Transitous needs only the coordinate. Only the Google-page fallbacks need the id
@@ -4546,7 +4907,52 @@ class MapViewModel @Inject constructor(
                     if (!owns(st)) st
                     else st.copy(stopDepartures = board, stopDeparturesLoading = false, stopDeparturesFor = p.id, stopDeparturesCachedAt = null)
                 }
-                startBoardRefresh(p.id, found.first)
+                if (inTY && !cat.contains("subway", ignoreCase = true) && !cat.contains("train", ignoreCase = true)) {
+                    val boardLabels = board.lines.mapNotNull { it.label }
+                    pollStopLiveBuses(p.id, boardLabels)
+                    stopRoutesJob?.cancel()
+                    stopRoutesJob = viewModelScope.launch {
+                        val distinctBaseLines = boardLabels
+                            .map { app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(it) }
+                            .filter { it.isNotBlank() && it.any { c -> c.isDigit() } }
+                            .distinct()
+                            .take(8)
+                        if (distinctBaseLines.isNotEmpty()) {
+                            val routes = coroutineScope {
+                                distinctBaseLines.map { lineNum ->
+                                    async(Dispatchers.IO) {
+                                        val path = runCatching {
+                                            app.vela.core.data.transporteya.TransporteYaClient.getRoutePath(http, lineNum)
+                                        }.getOrNull()
+                                        val color = path?.colorHex ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(lineNum)
+                                        (path?.segments ?: emptyList()) to color
+                                    }
+                                }.awaitAll()
+                            }
+                            val allSegments = mutableListOf<List<app.vela.core.model.LatLng>>()
+                            val allColors = mutableListOf<String>()
+                            for ((segs, color) in routes) {
+                                for (seg in segs) {
+                                    if (seg.size >= 2) {
+                                        allSegments.add(seg)
+                                        allColors.add(color)
+                                    }
+                                }
+                            }
+                            if (allSegments.isNotEmpty()) {
+                                _state.update { st ->
+                                    if (st.selected?.id != p.id) st
+                                    else st.copy(
+                                        busRouteSegments = allSegments,
+                                        busRouteColor = allColors.firstOrNull() ?: "#007AFF",
+                                        busRouteSegmentColors = allColors
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                startBoardRefresh(p.id, p.location.lat, p.location.lng)
                 return@launch
             }
             // The Google fallbacks need a Google listing and Google itself.
@@ -4631,8 +5037,20 @@ class MapViewModel @Inject constructor(
      *  No new keyless scraping. Needs the line's headsign (its destination) to aim the query. */
     fun openRouteDetail(line: app.vela.core.model.StopDepartureLine) {
         val origin = _state.value.selected?.location ?: return
-        val title = listOfNotNull(line.label, line.headsign?.takeIf { it.isNotBlank() }).joinToString(" · ")
+        val rawLine = line.label?.takeIf { it.isNotBlank() }
+            ?: line.headsign?.split(" ")?.firstOrNull { it.any { c -> c.isDigit() } }
+            ?: ""
+        val title = listOfNotNull(rawLine.ifBlank { null }, line.headsign?.takeIf { it.isNotBlank() }).joinToString(" · ")
         _state.update { it.copy(routeDetailLoading = true, routeDetailTitle = title, routeDetail = null) }
+        if (rawLine.isNotBlank()) {
+            val firstUpcoming = line.upcoming.firstOrNull()
+            trackBusLine(
+                linea = rawLine,
+                autoCenter = false,
+                stopLocation = origin,
+                targetVehicleId = firstUpcoming?.tripId
+            )
+        }
         routeDetailJob?.cancel()
         routeDetailJob = viewModelScope.launch {
             // PRIMARY: the GTFS trip itself. Transitous boards stamp each departure with its tripId,
@@ -4651,9 +5069,25 @@ class MapViewModel @Inject constructor(
             }
             android.util.Log.d("VelaRouteDetail", "gtfs=${gtfs != null} tripId=${tripId != null}")
             val step = gtfs ?: itineraryStep(line, origin)
+            val clean = if (rawLine.isNotBlank()) app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(rawLine) else ""
+            val color = line.colorHex ?: (if (clean.isNotBlank()) app.vela.core.data.transporteya.TransporteYaClient.getLineColor(clean) else "#007AFF")
+            val finalStep = step ?: TransitStep(
+                mode = line.mode,
+                line = TransitLine(name = rawLine, colorHex = color),
+                headsign = line.headsign ?: "Recorrido Línea $rawLine",
+                boardStop = TransitStopTime(name = _state.value.selected?.name ?: "Parada", location = origin)
+            )
             _state.update {
-                if (step == null) { flashStatus(appContext.getString(R.string.route_detail_unavailable)); it.copy(routeDetailLoading = false) }
-                else it.copy(routeDetail = step, routeDetailLoading = false)
+                val currentSegments = it.busRouteSegments
+                val segs = if (currentSegments.isEmpty() && finalStep.intermediateStops.isNotEmpty()) {
+                    val pts = buildList {
+                        finalStep.boardStop?.location?.let { add(it) }
+                        finalStep.intermediateStops.forEach { st -> st.location?.let { add(it) } }
+                        finalStep.alightStop?.location?.let { add(it) }
+                    }
+                    if (pts.size >= 2) listOf(pts) else emptyList()
+                } else currentSegments
+                it.copy(routeDetail = finalStep, routeDetailLoading = false, busRouteSegments = segs, busRouteColor = it.busRouteColor ?: color)
             }
         }
     }
@@ -5791,13 +6225,22 @@ class MapViewModel @Inject constructor(
                 recentlyViewedAtMs = android.os.SystemClock.elapsedRealtime()
             }
         }
+        stopRoutesJob?.cancel()
+        stopBusesJob?.cancel()
         _state.update {
+            val clearStopRoutes = it.trackedBusLine == null || it.trackedBusLine == "*"
+            val clearStopBuses = it.trackedBusLine == null
             it.copy(
                 selected = null, placesHere = emptyList(), reviews = emptyList(), reviewsLoading = false, reviewsFound = 0, loadingDetails = false,
                 routes = emptyList(), activeRoute = null, directionsOpen = false, flockOnRoute = emptyList(),
                 transit = emptyList(), transitLoading = false,
                 showSteps = false, previewStepIndex = null,
                 directionsWaypoints = emptyList(), pickingStop = false,
+                expectedBusTrace = emptyList(), expectedBusId = null,
+                liveBuses = if (clearStopBuses) emptyList() else it.liveBuses,
+                busRouteSegments = if (clearStopRoutes) emptyList() else it.busRouteSegments,
+                busRouteColor = if (clearStopRoutes) null else it.busRouteColor,
+                busRouteSegmentColors = if (clearStopRoutes) emptyList() else it.busRouteSegmentColors,
             )
         }
         // Opening a place pans the camera to center it, so the ambient POIs (loaded for the previous
@@ -6704,7 +7147,46 @@ class MapViewModel @Inject constructor(
         }
     }
 
+    fun toggleTransitMode() {
+        val next = !_state.value.isTransitActive
+        app.vela.ui.TransitLayer.set(appContext, next)
+        viewModelScope.launch {
+            val lines = if (next) {
+                withContext(Dispatchers.IO) {
+                    app.vela.core.data.transporteya.TransporteYaClient.getTransitNetworkLines(http)
+                }
+            } else emptyList()
+            _state.update {
+                it.copy(
+                    isTransitActive = next,
+                    tyTransitLines = lines,
+                    status = null,
+                    searching = false,
+                    suggestions = emptyList(),
+                    localSuggestions = emptyList()
+                )
+            }
+            transitStopsBox = null
+            viewport?.let { vp ->
+                refreshTransitStops(vp[0], vp[1], vp[2], vp[3], vp[4])
+            }
+        }
+    }
+
     fun quickSearch(category: String) {
+        if (category == "Transit station" || category == "Transporte") {
+            toggleTransitMode()
+            return
+        }
+        if (category.equals("Colectivos", ignoreCase = true) || category.equals("Buses", ignoreCase = true)) {
+            if (_state.value.trackedBusLine != null) {
+                clearTrackedBusLine()
+            } else {
+                _state.update { it.copy(query = category, suggestions = emptyList(), localSuggestions = emptyList()) }
+                trackAllBuses()
+            }
+            return
+        }
         _state.update { it.copy(query = category) }
         search()
     }
@@ -8545,7 +9027,14 @@ class MapViewModel @Inject constructor(
                 else -> it
             }
         }
-        if (expanded) shapeTransitLegs(itin)
+        if (expanded) {
+            shapeTransitLegs(itin)
+            val busLine = itin.lines.firstOrNull { it.mode == app.vela.core.model.TransitMode.BUS || it.mode == app.vela.core.model.TransitMode.GENERIC }?.name
+            if (busLine != null) {
+                val clean = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(busLine)
+                trackBusLine(clean, autoCenter = false)
+            }
+        }
     }
 
     private var transitShapeJob: Job? = null
@@ -12059,8 +12548,11 @@ class MapViewModel @Inject constructor(
         // declutter effect, and skipping the fetch here saves the per-viewport Transitous calls a
         // whole drive would otherwise fire at nav zoom.
         if (_state.value.navigating) return
-        // Transit-stop toggle (user 2026-07-15): treat "off" like zoomed-out - clear + skip.
-        if (!app.vela.ui.MapPoiPrefs.showTransit.value || zoom < app.vela.core.data.OpenServiceDials.transitStopsMinZoom()) {
+        val isTransitActive = _state.value.isTransitActive
+        val isColectivosActive = _state.value.trackedBusLine != null
+        val showBus = (app.vela.ui.MapPoiPrefs.showTransit.value || isColectivosActive) && (if (isColectivosActive) zoom >= 14.5 else zoom >= 15.0)
+        val showSubteTren = isTransitActive && zoom >= 11.5
+        if (!showBus && !showSubteTren) {
             transitStopsBox = null
             transitStopsFetch.cancel()
             if (_state.value.transitStops.isNotEmpty()) _state.update { it.copy(transitStops = emptyList()) }
@@ -12078,7 +12570,13 @@ class MapViewModel @Inject constructor(
             val s0 = south - padLat; val n0 = north + padLat; val w0 = west - padLng; val e0 = east + padLng
             val t0 = android.os.SystemClock.elapsedRealtime()
             val live = withContext(Dispatchers.IO) {
-                runCatching { app.vela.core.data.transit.Transitous.stopsInBox(http, s0, w0, n0, e0) }.getOrNull()
+                runCatching {
+                    app.vela.core.data.transit.Transitous.stopsInBox(
+                        http, s0, w0, n0, e0,
+                        includeSubteTren = showSubteTren,
+                        includeBus = showBus
+                    )
+                }.getOrNull()
             }
             val stops = if (live != null) {
                 withContext(Dispatchers.IO) { runCatching { transitStopCache.store(s0, w0, n0, e0, live) } }
@@ -12089,16 +12587,24 @@ class MapViewModel @Inject constructor(
                 withContext(Dispatchers.IO) { runCatching { transitStopCache.lookup(s0, w0, n0, e0) }.getOrNull() } ?: return@send false
             }
             transitStopsBox = doubleArrayOf(s0, w0, n0, e0)
-            // The station table for the view's region, when dial osmStations is on (SPEC 8,
-            // Stations from OSM); without one the feed rules group alone.
-            withContext(Dispatchers.IO) { runCatching { app.vela.data.OsmStationFiles.ensure(appContext, (south + north) / 2, (west + east) / 2) } }
-            // One icon per stop or station, by the one grouping rule every board path also uses
-            // (Transitous.stopIcons): bays onto their parent, a directional pair onto its midpoint,
-            // one station's several feeds onto one badge. The icon carries every mode of its
-            // stops: the stop filter in Settings asks "does anything of this kind stop here".
-            val icons = withContext(Dispatchers.Default) { app.vela.core.data.transit.Transitous.stopIcons(stops) }
-            android.util.Log.i("VelaTransit", "transit stops: ${stops.size} (${if (live != null) "live" else "cached"}), ${icons.size} icons, ${icons.count { app.vela.core.data.transit.Transitous.isStation(it) }} stations in ${android.os.SystemClock.elapsedRealtime() - t0} ms")
-            _state.update { it.copy(transitStops = icons) }
+            val filteredStops = stops.filter { st ->
+                if (st.isSubte || st.isTren) showSubteTren
+                else {
+                    if (!showBus) false
+                    else {
+                        val tracked = _state.value.trackedBusLine
+                        if (tracked == null || tracked == "*") true
+                        else st.lineas.any { it.equals(tracked, ignoreCase = true) || it.startsWith(tracked, ignoreCase = true) }
+                    }
+                }
+            }
+            val deduped = filteredStops.groupBy { it.parentId ?: it.stopId }.map { (_, group) ->
+                group.first().copy(
+                    modes = group.flatMap { it.modes }.distinct(),
+                    lineas = group.flatMap { it.lineas }.distinct(),
+                )
+            }
+            _state.update { it.copy(transitStops = app.vela.core.data.transit.Transitous.mergeDirectionalPairs(deduped)) }
             true
         }, landed = {
             // The map moved on while the request was out: ask for where it is now.
@@ -12106,25 +12612,60 @@ class MapViewModel @Inject constructor(
         })
     }
 
-    /** A tapped Transitous stop icon: open a lightweight place at the stop and fetch its board
-     *  DIRECTLY by stop id - no Google resolution, no name correlation. */
+    private var stopRoutesJob: kotlinx.coroutines.Job? = null
+    private var stopBusesJob: kotlinx.coroutines.Job? = null
+
+    /** A tapped Transitous stop icon: open a lightweight place at the stop, immediately show its
+     *  lines and draw their dotted route trajectories on the map, and fetch live departures. */
     fun onTransitStopTap(stop: app.vela.core.data.transit.Transitous.MapStop) {
         if (_state.value.navigating) return // dead during a live drive, like onPoiTap
         val placeholder = Place(
             id = "gtfs:${stop.stopId}",
             name = stop.name,
             location = app.vela.core.model.LatLng(stop.lat, stop.lon),
-            category = "Bus stop",
+            category = if (stop.isSubte) "Subway station" else if (stop.isTren) "Train station" else "Bus stop",
         )
+        val stopMode = when {
+            stop.isSubte -> app.vela.core.model.TransitMode.SUBWAY
+            stop.isTren -> app.vela.core.model.TransitMode.TRAIN
+            else -> app.vela.core.model.TransitMode.BUS
+        }
+        val fallbackLines = stop.lineas
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .map { raw ->
+                val clean = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(raw)
+                val color = stop.lineColorHex
+                    ?: if (clean.isNotBlank()) app.vela.core.data.transporteya.TransporteYaClient.getLineColor(clean) else "#007AFF"
+                app.vela.core.model.StopDepartureLine(
+                    label = raw,
+                    mode = stopMode,
+                    headsign = stop.lineName ?: "Recorrido por esta parada",
+                    colorHex = color,
+                    upcoming = emptyList()
+                )
+            }
+        val initialBoard = if (fallbackLines.isNotEmpty()) {
+            app.vela.core.model.StopDepartures(
+                stationName = stop.name.takeIf { it.isNotBlank() },
+                lines = fallbackLines
+            )
+        } else null
+
         reviewsJob?.cancel()
+        stopRoutesJob?.cancel()
+        stopBusesJob?.cancel()
         _state.update {
+            val clearPrevRoutes = it.trackedBusLine == null || it.trackedBusLine == "*"
+            val clearPrevBuses = it.trackedBusLine == null
             it.copy(
                 selected = placeholder,
                 results = emptyList(),
                 center = placeholder.location,
                 placesHere = emptyList(),
                 reviews = emptyList(),
-                stopDepartures = null,
+                stopDepartures = initialBoard,
                 stopDeparturesLoading = true,
                 stopDeparturesFor = placeholder.id,
                 reviewsLoading = false,
@@ -12134,20 +12675,104 @@ class MapViewModel @Inject constructor(
                 pickingOrigin = false, pickingDest = false,
                 pickingStop = false,
                 directionsOpen = false,
+                liveBuses = if (clearPrevBuses) emptyList() else it.liveBuses,
+                busRouteSegments = if (clearPrevRoutes) emptyList() else it.busRouteSegments,
+                busRouteColor = if (clearPrevRoutes) null else it.busRouteColor,
+                busRouteSegmentColors = if (clearPrevRoutes) emptyList() else it.busRouteSegmentColors,
             )
         }
         if (offlineNow()) { showCachedBoard(placeholder); return }
-        viewModelScope.launch {
+
+        if (!stop.isSubte && !stop.isTren && stop.lineas.isNotEmpty()) {
+            pollStopLiveBuses(placeholder.id, stop.lineas)
+        }
+
+        suspend fun loadStopRoutesForLines(rawLines: List<String>) {
+            if (stop.isSubte || stop.isTren) return
+            val distinctBaseLines = rawLines
+                .map { app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(it) }
+                .filter { it.isNotBlank() && it.any { c -> c.isDigit() } }
+                .distinct()
+                .take(8)
+            if (distinctBaseLines.isEmpty()) return
+            val routes = coroutineScope {
+                distinctBaseLines.map { lineNum ->
+                    async(Dispatchers.IO) {
+                        val path = runCatching {
+                            app.vela.core.data.transporteya.TransporteYaClient.getRoutePath(http, lineNum)
+                        }.getOrNull()
+                        val color = path?.colorHex ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(lineNum)
+                        (path?.segments ?: emptyList()) to color
+                    }
+                }.awaitAll()
+            }
+            val allSegments = mutableListOf<List<app.vela.core.model.LatLng>>()
+            val allColors = mutableListOf<String>()
+            for ((segs, color) in routes) {
+                for (seg in segs) {
+                    if (seg.size >= 2) {
+                        allSegments.add(seg)
+                        allColors.add(color)
+                    }
+                }
+            }
+            if (allSegments.isNotEmpty()) {
+                _state.update { st ->
+                    if (st.selected?.id != placeholder.id) st
+                    else st.copy(
+                        busRouteSegments = allSegments,
+                        busRouteColor = allColors.firstOrNull() ?: "#007AFF",
+                        busRouteSegmentColors = allColors
+                    )
+                }
+            }
+        }
+
+        stopRoutesJob = viewModelScope.launch {
+            // 1. Trazar inmediatamente los recorridos punteados de las líneas conocidas de la parada
+            if (stop.lineas.isNotEmpty()) {
+                launch { loadStopRoutesForLines(stop.lineas) }
+            }
+            // 2. Obtener arribos en tiempo real y fusionar con las líneas de la parada
             val board = withContext(Dispatchers.IO) {
                 runCatching { app.vela.core.data.transit.Transitous.boardFor(http, stop, app.vela.ui.DemoClock.epochSec()) }.getOrNull()
                     ?.also { if (it.lines.isNotEmpty()) transitBoardCache.put(stop.lat, stop.lon, it) }
             }
+            val mergedBoard = when {
+                board != null && board.lines.isNotEmpty() -> {
+                    val boardCleanSet = board.lines.mapNotNull { l ->
+                        l.label?.let { app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(it).lowercase() }
+                    }.toSet()
+                    val boardExactSet = board.lines.mapNotNull { it.label?.trim()?.lowercase() }.toSet()
+                    val missingFallbacks = fallbackLines.filter { fb ->
+                        val fbExact = fb.label?.trim()?.lowercase() ?: ""
+                        val fbClean = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(fbExact).lowercase()
+                        fbExact !in boardExactSet && fbClean !in boardCleanSet
+                    }
+                    board.copy(lines = board.lines + missingFallbacks)
+                }
+                else -> initialBoard
+            }
             _state.update { st ->
                 if (st.selected?.id != placeholder.id) st
-                else st.copy(stopDepartures = board?.takeIf { it.lines.isNotEmpty() }, stopDeparturesLoading = false, stopDeparturesFor = placeholder.id, stopDeparturesCachedAt = null)
+                else st.copy(
+                    stopDepartures = mergedBoard?.takeIf { it.lines.isNotEmpty() },
+                    stopDeparturesLoading = false,
+                    stopDeparturesFor = placeholder.id,
+                    stopDeparturesCachedAt = null,
+                )
             }
-            android.util.Log.i("VelaDepartures", "stop icon lines=${board?.lines?.size ?: -1} ids=${app.vela.core.data.transit.Transitous.boardIds(stop).size}")
-            if (board != null && board.lines.isNotEmpty()) startBoardRefresh(placeholder.id, stop)
+            // Si el board descubrió líneas adicionales (o la parada no tenía líneas precargadas), trazar sus recorridos y colectivos en vivo
+            val discoveredLines = (stop.lineas + (mergedBoard?.lines?.mapNotNull { it.label } ?: emptyList())).distinct()
+            if (discoveredLines.size > stop.lineas.distinct().size || _state.value.busRouteSegments.isEmpty()) {
+                loadStopRoutesForLines(discoveredLines)
+                if (!stop.isSubte && !stop.isTren) {
+                    pollStopLiveBuses(placeholder.id, discoveredLines)
+                }
+            }
+            if (mergedBoard != null && mergedBoard.lines.isNotEmpty()) {
+                startBoardRefresh(placeholder.id, stop.lat, stop.lon, stop, fallbackLines)
+            }
         }
     }
 

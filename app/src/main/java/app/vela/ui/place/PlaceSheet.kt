@@ -395,18 +395,24 @@ fun PlaceSheet(
     // so the panel must stop under it instead). Between a 200dp floor and a ~286dp cap there is
     // no room for a distinct middle stop, so peek = expanded and the panel steps minimized <->
     // tall, Google's landscape feel. Portrait numbers are untouched.
+    val isTransitStop = place.id.startsWith("gtfs:") || stopDepartures != null || stopDeparturesLoading || place.category?.lowercase()?.let { c ->
+        listOf("station", "stop", "transit", "transport", "hub", "bus", "subway", "metro", "tram", "rail", "ferry", "terminal", "platform").any { it in c }
+    } == true
     val landscapeSheet = LocalConfiguration.current.screenWidthDp > screenH
     // The search bar steps aside for an open panel in landscape, so the panel takes the height
     // up to just under the status bar, as Google's does.
     val landscapeExpH = maxOf(screenH + 8f, screenH * 0.55f)
     val minH = if (singleDetent) screenH * 0.30f
     else if (landscapeSheet) maxOf(screenH * 0.26f, 200f).coerceAtMost(screenH * 0.55f)
+    else if (isTransitStop) screenH * 0.18f
     else screenH * 0.26f
     val peekH = if (singleDetent) screenH * 0.30f
     else if (landscapeSheet) landscapeExpH
+    else if (isTransitStop) screenH * 0.34f
     else screenH * 0.56f
     val expH = if (singleDetent) screenH * 0.30f
     else if (landscapeSheet) landscapeExpH
+    else if (isTransitStop) screenH * 0.86f
     else screenH * 0.92f
     fun detentFor(expanded: Boolean, minimized: Boolean) = when {
         expanded -> expH
@@ -1633,6 +1639,7 @@ fun DirectionsPanel(
     onWalkDirections: suspend (LatLng, LatLng) -> List<String> = { _, _ -> emptyList() },
     onStartTransit: (TransitItinerary) -> Unit = {},
     onTransitPreview: (TransitItinerary, Boolean) -> Unit = { _, _ -> },
+    onTrackLine: (String) -> Unit = {},
     onTimeSelected: (Int, Long?) -> Unit = { _, _ -> },
     transitPrefer: Set<Int> = emptySet(), // preferred vehicle kinds, transit only (issue #431)
     onTransitPrefer: (Set<Int>) -> Unit = {},
@@ -1990,7 +1997,7 @@ fun DirectionsPanel(
                 TrafficOnTapRow(onShowTraffic, ink, Modifier.padding(top = 8.dp))
             }
             if (currentMode == TravelMode.TRANSIT) {
-                TransitBoard(transit, transitLoading, ink, dim, dark, onWalkDirections, onStartTransit, onTransitPreview)
+                TransitBoard(transit, transitLoading, ink, dim, dark, onWalkDirections, onStartTransit, onTransitPreview, onTrackLine)
             } else {
                 if (currentMode == TravelMode.BICYCLE) BikeShareSection(ink, dim, dark)
                 Spacer(Modifier.height(12.dp))
@@ -2443,6 +2450,7 @@ private fun TransitBoard(
     onWalkDirections: suspend (LatLng, LatLng) -> List<String> = { _, _ -> emptyList() },
     onStartTransit: (TransitItinerary) -> Unit = {},
     onPreview: (TransitItinerary, Boolean) -> Unit = { _, _ -> },
+    onTrackLine: (String) -> Unit = {},
 ) {
     Spacer(Modifier.height(10.dp))
     when {
@@ -2466,7 +2474,7 @@ private fun TransitBoard(
             // A new set of results drops the expansions kept for the old one (issue #812).
             LaunchedEffect(trips) { app.vela.ui.TransitExpanded.prune(trips.map { app.vela.ui.TransitExpanded.keyOf(it) }) }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                trips.take(6).forEach { TransitRow(it, nowSec, ink, dim, dark, onWalkDirections, onStartTransit, onPreview) }
+                trips.take(6).forEach { TransitRow(it, nowSec, ink, dim, dark, onWalkDirections, onStartTransit, onPreview, onTrackLine) }
             }
         }
     }
@@ -2575,7 +2583,17 @@ private fun departsInLabel(depEpochSec: Long?, nowSec: Long): String? {
 }
 
 @Composable
-private fun TransitRow(t: TransitItinerary, nowSec: Long, ink: Color, dim: Color, dark: Boolean, onWalkDirections: suspend (LatLng, LatLng) -> List<String> = { _, _ -> emptyList() }, onStartTransit: (TransitItinerary) -> Unit = {}, onPreview: (TransitItinerary, Boolean) -> Unit = { _, _ -> }) {
+private fun TransitRow(
+    t: TransitItinerary,
+    nowSec: Long,
+    ink: Color,
+    dim: Color,
+    dark: Boolean,
+    onWalkDirections: suspend (LatLng, LatLng) -> List<String> = { _, _ -> emptyList() },
+    onStartTransit: (TransitItinerary) -> Unit = {},
+    onPreview: (TransitItinerary, Boolean) -> Unit = { _, _ -> },
+    onTrackLine: (String) -> Unit = {},
+) {
     // Held outside the row (issue #812): the row leaves composition when the sheet drops to its
     // card and came back collapsed, with its itinerary still drawn on the map.
     val expandedKey = app.vela.ui.TransitExpanded.keyOf(t)
@@ -2592,43 +2610,14 @@ private fun TransitRow(t: TransitItinerary, nowSec: Long, ink: Color, dim: Color
             .clip(RoundedCornerShape(12.dp))
             .background(SheetPalette.row(dark)),
     ) {
-        // Only the summary opens and closes the card, so the Start button and the steps under it
-        // are D-pad stops of their own: a card focused whole hid them (issue #1024).
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .then(if (canExpand) Modifier.dpadHighlight(RoundedCornerShape(12.dp)).clickable { app.vela.ui.TransitExpanded.open[expandedKey] = !expanded; onPreview(t, !expanded) } else Modifier)
-                .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = if (expanded) 6.dp else 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (countdown != null || boardDelay != null) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    countdown?.let {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (live) SheetPalette.TrafficGreen else ink,
-                        )
-                    }
-                    if (live) {
-                        Box(Modifier.size(6.dp).clip(CircleShape).background(SheetPalette.TrafficGreen))
-                        Text(
-                            stringResource(R.string.place_transit_live),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = SheetPalette.TrafficGreen,
-                        )
-                    }
-                    boardDelay?.let {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = SheetPalette.TrafficRed,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
+                        boardDelay?.let {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = SheetPalette.TrafficRed,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
                     }
                 }
             }
@@ -2664,7 +2653,7 @@ private fun TransitRow(t: TransitItinerary, nowSec: Long, ink: Color, dim: Color
                             tint = dim,
                             modifier = Modifier.size(14.dp),
                         )
-                        LinePill(line)
+                        LinePill(line, onClick = { onTrackLine(line.name) })
                     }
                     // More rides than fit: say how many, so the card never reads as the whole trip.
                     if (t.lines.size > 4) Text("+${t.lines.size - 4}", style = MaterialTheme.typography.labelMedium, color = dim)
@@ -2688,7 +2677,7 @@ private fun TransitRow(t: TransitItinerary, nowSec: Long, ink: Color, dim: Color
                     }
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    t.steps.forEach { TransitStepRow(it, ink, dim, onWalkDirections) }
+                    t.steps.forEach { TransitStepRow(it, ink, dim, onWalkDirections, onTrackLine) }
                 }
                 // Service alerts (detours / info) for the ridden lines.
                 if (t.alerts.isNotEmpty()) {
@@ -2730,7 +2719,13 @@ private fun TransitRow(t: TransitItinerary, nowSec: Long, ink: Color, dim: Color
 /** One leg in the expanded drill-down: a mode glyph + the line/"Walk" title and a
  *  times·duration·distance subtitle ("Bus 42B / 5:48 AM – 6:41 AM · 53 min"). */
 @Composable
-private fun TransitStepRow(s: TransitStep, ink: Color, dim: Color, onWalkDirections: suspend (LatLng, LatLng) -> List<String> = { _, _ -> emptyList() }) {
+private fun TransitStepRow(
+    s: TransitStep,
+    ink: Color,
+    dim: Color,
+    onWalkDirections: suspend (LatLng, LatLng) -> List<String> = { _, _ -> emptyList() },
+    onTrackLine: (String) -> Unit = {},
+) {
     // Walk leg — "Walk · 11 min · 0.5 mi", tap to expand turn-by-turn walking directions
     // (fetched on demand via the walk router between this leg's endpoints).
     if (s.line == null) {
@@ -2785,7 +2780,7 @@ private fun TransitStepRow(s: TransitStep, ink: Color, dim: Color, onWalkDirecti
         Icon(transitModeIcon(s.mode), null, tint = lineColor, modifier = Modifier.padding(top = 2.dp).size(18.dp))
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                LinePill(line)
+                LinePill(line, onClick = { onTrackLine(line.name) })
                 s.headsign?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = ink, maxLines = 2) }
                 if (s.rental?.electric == true) {
                     Text(stringResource(R.string.place_bike_share_ebike), style = MaterialTheme.typography.labelMedium, color = dim)
@@ -3067,50 +3062,76 @@ fun RouteDetailSheet(
             step?.alightStop?.let { a -> if (mid.none { it.name == a.name } && step.boardStop?.name != a.name) add(a) }
         }
     }
-    // The map draws nothing under the page. Not while it slides away: the map comes back under it.
-    app.vela.ui.map.CoversWholeMap(on = app.vela.ui.LocalSheetActive.current)
-    Surface(Modifier.fillMaxSize().coversMap(), color = if (dark) SheetDark else SheetLight) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-            // Header: back + the route pill + headsign.
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                IconButton(onClick = onClose, modifier = Modifier.focusRequester(backFocus).dpadHighlight()) {
-                    Icon(Sym.ArrowBack, contentDescription = stringResource(R.string.place_close), tint = ink)
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+        // Área superior táctil para ver el mapa o volver
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.42f)
+                .align(Alignment.TopCenter)
+                .clickable { onClose() }
+        )
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.58f)
+                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                .coversMap(),
+            color = if (dark) SheetDark else SheetLight,
+            shadowElevation = 16.dp,
+        ) {
+            Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+                // Manija de arrastre
+                Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier
+                            .size(36.dp, 4.dp)
+                            .clip(CircleShape)
+                            .background(if (dark) Color(0xFF4A5568) else Color(0xFFCBD5E1))
+                    )
                 }
-                step?.line?.let { LinePill(it) }
-                Text(
-                    routeDetailHeader(title, step?.headsign, step?.line?.name),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = ink,
-                    maxLines = 2,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            step?.numStops?.let { n ->
-                Text(
-                    pluralStringResource(R.plurals.place_transit_stops, n, n),
-                    style = MaterialTheme.typography.labelMedium, color = dim,
-                    modifier = Modifier.padding(start = 16.dp, bottom = 4.dp),
-                )
-            }
-            HorizontalDivider(color = SheetPalette.row(dark))
-            if (stops.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    if (loading || step == null) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                    else Text(stringResource(R.string.route_detail_unavailable), style = MaterialTheme.typography.bodyMedium, color = dim)
+                // Header: back + the route pill + headsign.
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    IconButton(onClick = onClose, modifier = Modifier.focusRequester(backFocus).dpadHighlight()) {
+                        Icon(Sym.ArrowBack, contentDescription = stringResource(R.string.place_close), tint = ink)
+                    }
+                    step?.line?.let { LinePill(it) }
+                    Text(
+                        routeDetailHeader(title, step?.headsign, step?.line?.name),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = ink,
+                        maxLines = 2,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
-                return@Column
-            }
-            // Open ON the boarding stop; the already-passed stops are a scroll-up away.
-            val listState = rememberLazyListState(initialFirstVisibleItemIndex = prior.size)
-            LazyColumn(Modifier.fillMaxSize().padding(horizontal = 4.dp), state = listState) {
-                itemsIndexed(stops) { i, stop ->
-                    val isBoard = i == prior.size
-                    val isLast = i == stops.lastIndex
-                    RouteStopRow(stop, lineColor, ink, dim, isBoard, isLast, dark, past = i < prior.size, isTop = i == 0, onClick = { onStopTap(stop) })
+                }
+                step?.numStops?.let { n ->
+                    Text(
+                        pluralStringResource(R.plurals.place_transit_stops, n, n),
+                        style = MaterialTheme.typography.labelMedium, color = dim,
+                        modifier = Modifier.padding(start = 16.dp, bottom = 4.dp),
+                    )
+                }
+                HorizontalDivider(color = SheetPalette.row(dark))
+                if (stops.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        if (loading || step == null) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                        else Text(stringResource(R.string.route_detail_unavailable), style = MaterialTheme.typography.bodyMedium, color = dim)
+                    }
+                    return@Column
+                }
+                // Open ON the boarding stop; the already-passed stops are a scroll-up away.
+                val listState = rememberLazyListState(initialFirstVisibleItemIndex = prior.size)
+                LazyColumn(Modifier.fillMaxSize().padding(horizontal = 4.dp), state = listState) {
+                    itemsIndexed(stops) { i, stop ->
+                        val isBoard = i == prior.size
+                        val isLast = i == stops.lastIndex
+                        RouteStopRow(stop, lineColor, ink, dim, isBoard, isLast, dark, past = i < prior.size, isTop = i == 0, onClick = { onStopTap(stop) })
+                    }
                 }
             }
         }
@@ -3498,7 +3519,7 @@ internal fun routeDetailHeader(title: String?, headsign: String?, pillName: Stri
  *  system to the bike-share teal. A color that would melt into the sheet (a white line on the
  *  light sheet) keeps its fill and gets a thin outline ([BadgeContrast]). */
 @Composable
-private fun LinePill(line: TransitLine) {
+private fun LinePill(line: TransitLine, onClick: (() -> Unit)? = null) {
     val fallback = if (line.mode == TransitMode.BIKE_SHARE) bikeShareTeal() else MaterialTheme.colorScheme.primary
     val bg = parseHexColor(line.colorHex) ?: fallback
     val fg = parseHexColor(line.textColorHex) ?: if (bg.luminance() > 0.5f) Color(0xFF202124) else Color.White
@@ -3509,6 +3530,7 @@ private fun LinePill(line: TransitLine) {
             .clip(shape)
             .background(bg)
             .then(if (BadgeContrast.needsOutline(bg, dark)) Modifier.border(1.dp, app.vela.ui.SheetPalette.dim(dark).copy(alpha = 0.7f), shape) else Modifier)
+            .then(if (onClick != null) Modifier.dpadHighlight(RoundedCornerShape(6.dp)).clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),

@@ -58,6 +58,7 @@ class TransitStopCache(private val context: Context) {
                     for (j in 0 until stopsArr.length()) {
                         val st = stopsArr.getJSONObject(j)
                         val sib = st.optJSONArray("sib")
+                        val lins = st.optJSONArray("li")
                         stops.add(
                             Transitous.MapStop(
                                 name = st.optString("n"),
@@ -67,6 +68,12 @@ class TransitStopCache(private val context: Context) {
                                 lon = st.optDouble("lo"),
                                 siblingIds = sib?.let { arr -> List(arr.length()) { arr.getString(it) } } ?: emptyList(),
                                 modes = st.optJSONArray("md")?.let { arr -> List(arr.length()) { arr.getString(it) } } ?: emptyList(),
+                                lineas = lins?.let { arr -> List(arr.length()) { arr.getString(it) } } ?: emptyList(),
+                                isSubte = st.optBoolean("sub", false),
+                                isTren = st.optBoolean("trn", false),
+                                isMajorHub = st.optBoolean("hub", false),
+                                lineName = st.optString("ln").takeIf { it.isNotEmpty() },
+                                lineColorHex = st.optString("col").takeIf { it.isNotEmpty() },
                             ),
                         )
                     }
@@ -84,13 +91,18 @@ class TransitStopCache(private val context: Context) {
             for (a in list) {
                 val stops = JSONArray()
                 for (st in a.stops) {
-                    stops.put(
-                        JSONObject()
-                            .put("n", st.name).put("i", st.stopId).put("p", st.parentId ?: "")
-                            .put("la", st.lat).put("lo", st.lon)
-                            .put("sib", JSONArray(st.siblingIds))
-                            .put("md", JSONArray(st.modes)),
-                    )
+                    val o = JSONObject()
+                        .put("n", st.name).put("i", st.stopId).put("p", st.parentId ?: "")
+                        .put("la", st.lat).put("lo", st.lon)
+                        .put("sib", JSONArray(st.siblingIds))
+                        .put("md", JSONArray(st.modes))
+                    if (st.lineas.isNotEmpty()) o.put("li", JSONArray(st.lineas))
+                    if (st.isSubte) o.put("sub", true)
+                    if (st.isTren) o.put("trn", true)
+                    if (st.isMajorHub) o.put("hub", true)
+                    st.lineName?.let { o.put("ln", it) }
+                    st.lineColorHex?.let { o.put("col", it) }
+                    stops.put(o)
                 }
                 arr.put(
                     JSONObject()
