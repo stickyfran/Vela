@@ -12603,24 +12603,27 @@ class MapViewModel @Inject constructor(
                 withContext(Dispatchers.IO) { runCatching { transitStopCache.lookup(s0, w0, n0, e0) }.getOrNull() } ?: return@send false
             }
             transitStopsBox = doubleArrayOf(s0, w0, n0, e0)
-            val filteredStops = stops.filter { st ->
-                if (st.isSubte || st.isTren) showSubteTren
-                else {
-                    if (!showBus) false
+            val tracked = _state.value.trackedBusLine
+            val merged = withContext(Dispatchers.Default) {
+                val filteredStops = stops.filter { st ->
+                    if (st.isSubte || st.isTren) showSubteTren
                     else {
-                        val tracked = _state.value.trackedBusLine
-                        if (tracked == null || tracked == "*") true
-                        else st.lineas.any { it.equals(tracked, ignoreCase = true) || it.startsWith(tracked, ignoreCase = true) }
+                        if (!showBus) false
+                        else {
+                            if (tracked == null || tracked == "*") true
+                            else st.lineas.any { it.equals(tracked, ignoreCase = true) || it.startsWith(tracked, ignoreCase = true) }
+                        }
                     }
                 }
+                val deduped = filteredStops.groupBy { it.parentId ?: it.stopId }.map { (_, group) ->
+                    group.first().copy(
+                        modes = group.flatMap { it.modes }.distinct(),
+                        lineas = group.flatMap { it.lineas }.distinct(),
+                    )
+                }
+                app.vela.core.data.transit.Transitous.mergeDirectionalPairs(deduped)
             }
-            val deduped = filteredStops.groupBy { it.parentId ?: it.stopId }.map { (_, group) ->
-                group.first().copy(
-                    modes = group.flatMap { it.modes }.distinct(),
-                    lineas = group.flatMap { it.lineas }.distinct(),
-                )
-            }
-            _state.update { it.copy(transitStops = app.vela.core.data.transit.Transitous.mergeDirectionalPairs(deduped)) }
+            _state.update { it.copy(transitStops = merged) }
             true
         }, landed = {
             // The map moved on while the request was out: ask for where it is now.
