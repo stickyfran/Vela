@@ -416,6 +416,8 @@
     <string name="navservice_notif_text_faster_available"> · ruta más rápida disponible</string>
     <string name="navservice_notif_action_end">Finalizar</string>
     <string name="navservice_channel_name">Navegación</string>
+    <string name="cat_colectivos">Colectivos</string>
+    <string name="cat_transit">Transporte</string>
     <string name="cat_restaurants">Restaurantes</string>
     <string name="cat_coffee">Café</string>
     <string name="cat_gas">Gasolina</string>

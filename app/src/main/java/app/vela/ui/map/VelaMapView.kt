@@ -1,10 +1,14 @@
 package app.vela.ui.map
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Typeface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -380,6 +384,20 @@ private const val TRANSIT_STOP_INDEX_PROP = "vela_transit_stop_index"
 // Rail and subway stations from the basemap's poi layer (issue #999), below street zoom.
 private const val OSM_STATIONS_LAYER = "vela-osm-stations"
 private var lastOsmStationsKey: List<Boolean>? = null
+private const val TRANSIT_NETWORK_SRC = "vela-transit-network-src"
+private const val TRANSIT_NETWORK_CASING_LAYER = "vela-transit-net-casing"
+private const val TRANSIT_NETWORK_LAYER = "vela-transit-net-line"
+private const val TRANSIT_NETWORK_LABEL_LAYER = "vela-transit-net-labels"
+private const val LIVE_BUSES_SRC = "vela-live-buses-src" // colectivos en vivo (Transporte YA)
+private const val LIVE_BUSES_ARROW_LAYER = "vela-live-buses-arrow"
+private const val LIVE_BUSES_LAYER = "vela-live-buses"
+private const val LIVE_BUS_IMG = "vela-live-bus-badge"
+private const val BUS_ROUTE_SRC = "vela-bus-route-src"
+private const val BUS_ROUTE_CASING_LAYER = "vela-bus-route-casing"
+private const val BUS_ROUTE_LAYER = "vela-bus-route"
+private const val EXPECTED_BUS_TRACE_SRC = "vela-expected-bus-trace-src"
+private const val EXPECTED_BUS_TRACE_CASING_LAYER = "vela-expected-bus-trace-casing"
+private const val EXPECTED_BUS_TRACE_LAYER = "vela-expected-bus-trace"
 private const val AMBIENT_INDEX_PROP = "vela-ambient-index"
 private const val ACCURACY_SRC = "vela-me-accuracy-src"
 private const val ACCURACY_LAYER = "vela-me-accuracy"
@@ -570,6 +588,17 @@ private var lastFlockControls: List<app.vela.core.data.TrafficControl>? = null
 private var lastAppliedFlock: List<app.vela.core.data.AlprCamera>? = null
 private var lastAppliedSpeedCams: List<app.vela.core.data.SpeedCamera>? = null
 private var lastAppliedTransitStops: List<app.vela.core.data.transit.Transitous.MapStop>? = null
+private var lastAppliedTransitLines: List<app.vela.core.data.transporteya.TransporteYaClient.TransitNetworkLine>? = null
+private var lastAppliedTransitOn: Boolean? = null
+private var lastAppliedLiveBusesRaw: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition>? = null
+private var currentLiveBuses: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition> = emptyList()
+private var currentMapLibreMap: org.maplibre.android.maps.MapLibreMap? = null
+private var currentStyleRef: Style? = null
+private var currentMapContext: android.content.Context? = null
+private var lastAppliedBusRouteSegments: List<List<LatLng>>? = null
+private var lastAppliedBusRouteColor: String? = null
+private var lastAppliedBusRouteSegmentColors: List<String>? = null
+private var lastAppliedExpectedBusTrace: List<LatLng>? = null
 
 /** One saved place drawn on the browse map (issue #171): its list's icon key + color. */
 data class SavedPin(val lat: Double, val lng: Double, val icon: String, val color: Long, val iconUrl: String? = null, val name: String = "")
@@ -1014,9 +1043,16 @@ fun VelaMapView(
     trafficControls: List<app.vela.core.data.TrafficControl> = emptyList(), // OSM lights + stop signs drawn at high zoom
     flockCameras: List<app.vela.core.data.AlprCamera> = emptyList(), // ALPR/Flock cameras drawn at high zoom
     speedCameras: List<app.vela.core.data.SpeedCamera> = emptyList(), // fixed radar cameras (issue #229)
+    liveBuses: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition> = emptyList(),
+    busRouteSegments: List<List<LatLng>> = emptyList(),
+    busRouteColor: String? = null,
+    busRouteSegmentColors: List<String> = emptyList(),
+    expectedBusTrace: List<LatLng> = emptyList(),
+    onBusTap: (String) -> Unit = {},
     transitStops: List<app.vela.core.data.transit.Transitous.MapStop> = emptyList(), // canonical GTFS stops at street zoom
     bikeStations: List<app.vela.core.data.transit.Transitous.BikeStation> = emptyList(), // bike-share stations, empty while the layer is off
     onBikeStationTap: (app.vela.core.data.transit.Transitous.BikeStation) -> Unit = {},
+    tyTransitLines: List<app.vela.core.data.transporteya.TransporteYaClient.TransitNetworkLine> = emptyList(),
     navBannerBottomPx: Int = 0, // measured screen-Y of the maneuver banner's bottom edge; drops the compass below it during nav
     navBarTopPx: Float = 0f, // the nav bar's top edge in window px (0 = unknown); passed street bubbles fade out above it
     // Compass tap: return true to CONSUME (nav uses it to toggle heading-up/north-up); false runs
@@ -1123,6 +1159,7 @@ fun VelaMapView(
     val transitStopsNow = rememberUpdatedState(transitStops)
     val bikeStationTap = rememberUpdatedState(onBikeStationTap)
     val bikeStationsNow = rememberUpdatedState(bikeStations)
+    val busTap = rememberUpdatedState(onBusTap)
     val parkingTap = rememberUpdatedState(onParkingTap)
     val cameraIdle = rememberUpdatedState(onCameraIdle)
     val longPress = rememberUpdatedState(onMapLongPress)
@@ -4751,6 +4788,24 @@ fun VelaMapView(
                     // with a stop beside it opened the departures board however dead-on the tap was.
                     // The same lesson the ambient dots taught, applied to the third layer.
                     val gtfsStop = feats.filter { it.hasProperty(TRANSIT_STOP_INDEX_PROP) }.minByOrNull(::screenDist2)
+                    // A tapped live bus pointer (Transporte YA) - detectable por pastilla o por brújula
+                    val busHit = map.queryRenderedFeatures(RectF(p.x - r, p.y - r, p.x + r, p.y + r), LIVE_BUSES_LAYER, LIVE_BUSES_ARROW_LAYER)
+                        .firstOrNull { it.hasProperty("linea") || it.hasProperty("label") }
+                    if (busHit != null) {
+                        val linea = if (busHit.hasProperty("linea")) busHit.getStringProperty("linea") else busHit.getStringProperty("label")
+                        val ramal = if (busHit.hasProperty("ramal") && !busHit.getStringProperty("ramal").isNullOrBlank()) " · Ramal ${busHit.getStringProperty("ramal")}" else ""
+                        val interno = if (busHit.hasProperty("interno") && !busHit.getStringProperty("interno").isNullOrBlank()) " · Int ${busHit.getStringProperty("interno")}" else ""
+                        val speed = if (busHit.hasProperty("speed")) busHit.getNumberProperty("speed")?.toFloat() ?: 0f else 0f
+                        val speedTxt = if (speed > 1f) " · ${speed.toInt()} km/h" else ""
+                        val msg = "Colectivo Línea $linea$ramal$interno$speedTxt"
+                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                        busTap.value(linea)
+                        return@handleTap true
+                    }
+                    if (gtfsStop != null) {
+                        transitStopsNow.value.getOrNull(gtfsStop.getNumberProperty(TRANSIT_STOP_INDEX_PROP).toInt())
+                            ?.let { st -> transitStopTap.value(st); return@handleTap true }
+                    }
                     // Ambient Google POIs and NAMED basemap POIs are the same kind of thing at street
                     // zoom - two interleaved layers of businesses - so they compete by DISTANCE, not by
                     // class: the old absolute priority let an ambient DOT (a few px wide, all but
@@ -6021,6 +6076,9 @@ fun VelaMapView(
                 lastAppliedFlock = null
                 lastAppliedSpeedCams = null
                 lastAppliedTransitStops = null
+                lastAppliedBusRouteSegments = null
+                lastAppliedBusRouteColor = null
+                lastAppliedBusRouteSegmentColors = null
                 lastTransitBusHidden = null
                 lastOsmStationsKey = null
                 origPoiTransitFilter = null
@@ -6049,7 +6107,7 @@ fun VelaMapView(
                 }
                 if (satelliteOn) applySatelliteLabels(style) else sinkWaterLabels(style)
                 emphasizeShields(context, style)
-                applyData(map, style, context, darkTheme, ambientCoversView, routePolyline, routeColor, routeDashed, routeTrafficSpans, alternates, altColor, markers, ambientPois, trafficControls, flockCameras, speedCameras, transitStops, mePaint, meBearing, myAccuracyM, locationStale, previewTarget, routeProgress, navMode, navDriveMode, driveLive, parkingSpot, savedPins, poisEnabled, svPose)
+                applyData(map, style, context, darkTheme, ambientCoversView, routePolyline, routeColor, routeDashed, routeTrafficSpans, alternates, altColor, markers, ambientPois, trafficControls, flockCameras, speedCameras, liveBuses, busRouteSegments, busRouteColor, busRouteSegmentColors, expectedBusTrace, transitStops, mePaint, meBearing, myAccuracyM, locationStale, previewTarget, routeProgress, navMode, navDriveMode, parkingSpot, savedPins, poisEnabled, svPose, tyTransitLines, transitOn)
                 ensureSatellite(style, satelliteOn)
                 ensureNavRoadLabels(style, driveLive, darkTheme, context.resources.displayMetrics.density, navLabelExclude)
                 // The traffic raster is Google's tile server; off entirely without Google, and
@@ -6063,7 +6121,7 @@ fun VelaMapView(
             }
         } else {
             styleRef?.let {
-                applyData(map, it, context, darkTheme, ambientCoversView, routePolyline, routeColor, routeDashed, routeTrafficSpans, alternates, altColor, markers, ambientPois, trafficControls, flockCameras, speedCameras, transitStops, mePaint, meBearing, myAccuracyM, locationStale, previewTarget, routeProgress, navMode, navDriveMode, driveLive, parkingSpot, savedPins, poisEnabled, svPose)
+                applyData(map, it, context, darkTheme, ambientCoversView, routePolyline, routeColor, routeDashed, routeTrafficSpans, alternates, altColor, markers, ambientPois, trafficControls, flockCameras, speedCameras, liveBuses, busRouteSegments, busRouteColor, busRouteSegmentColors, expectedBusTrace, transitStops, mePaint, meBearing, myAccuracyM, locationStale, previewTarget, routeProgress, navMode, navDriveMode, parkingSpot, savedPins, poisEnabled, svPose, tyTransitLines, transitOn)
                 // AUDIT FIX 3e (2026-07-15): the ensure* helpers are idempotent but each call
                 // probes the style over JNI (getLayer/getSource) - per recomposition, that's
                 // four probe sets during every camera flight for nothing. They only need to run
@@ -7341,50 +7399,53 @@ PropertyFactory.iconPadding(2f),
     listOf(PoiIcons.STOP_METRO_IMG, PoiIcons.STOP_TRAIN_IMG).forEach { if (style.getImage(it) == null) style.addImage(it, transitStopBitmap()) }
     if (style.getSource(TRANSIT_STOPS_SRC) == null) {
         style.addSource(GeoJsonSource(TRANSIT_STOPS_SRC, GeoJsonOptions().withMaxZoom(18)))
-        // Deliberately a touch smaller than the POI markers (stops are dense), but not tiny -
-        // the first cut (0.62-1.2) read too small on device (user 2026-07-13).
-        val stopSize = transitStopSize(1f)
+        val stopSize = Expression.interpolate(
+            Expression.linear(), Expression.zoom(),
+            Expression.stop(11f, 0.85f),
+            Expression.stop(14f, 0.95f),
+            Expression.stop(16f, 1.05f),
+            Expression.stop(18f, 1.25f),
+        )
         style.addLayer(
             SymbolLayer(TRANSIT_STOPS_LAYER, TRANSIT_STOPS_SRC).apply {
-                // Bus stops one step closer than the stops are FETCHED (user 2026-09-22, Midtown at
-                // 1000 ft was a carpet of bus badges; Google holds them back too). The fetch still
-                // starts at TRANSIT_STOPS_MIN_ZOOM (15) on purpose: while stops are loaded the
-                // basemap's own OSM bus icons stay hidden, so z15 shows neither instead of the
-                // basemap's. Stations show from the fetch on (issue #999), where the basemap's own
-                // stations step aside for them.
-                setMinZoom(15f)
-                setFilter(
-                    Expression.any(
-                        Expression.neq(Expression.get("kind"), Expression.literal("bus")),
-                        Expression.gte(Expression.zoom(), Expression.literal(16f)),
-                    ),
-                )
+                setMinZoom(11.0f)
                 setProperties(
-                    // A station where a subway or a train calls wears its glyph; a bus stop the bus.
-                    // Stations place first, so their names win a crowded corner (issue #900).
                     PropertyFactory.iconImage(
-                        Expression.match(
-                            Expression.get("kind"), Expression.literal(TRANSIT_STOP_IMG),
-                            Expression.stop("train", PoiIcons.STOP_TRAIN_IMG),
-                            Expression.stop("metro", PoiIcons.STOP_METRO_IMG),
-                        ),
-                    ),
-                    PropertyFactory.symbolSortKey(
-                        Expression.match(
-                            Expression.get("kind"), Expression.literal(2f),
-                            Expression.stop("train", 0f), Expression.stop("metro", 1f),
+                        Expression.step(
+                            Expression.zoom(),
+                            Expression.coalesce(
+                                Expression.get("icon_id_compact"),
+                                Expression.match(
+                                    Expression.get("kind"), Expression.literal(TRANSIT_STOP_IMG),
+                                    Expression.stop("train", PoiIcons.STOP_TRAIN_IMG),
+                                    Expression.stop("metro", PoiIcons.STOP_METRO_IMG),
+                                ),
+                            ),
+                            Expression.stop(
+                                15.8f,
+                                Expression.coalesce(
+                                    Expression.get("icon_id_extended"),
+                                    Expression.get("icon_id_compact"),
+                                    Expression.match(
+                                        Expression.get("kind"), Expression.literal(TRANSIT_STOP_IMG),
+                                        Expression.stop("train", PoiIcons.STOP_TRAIN_IMG),
+                                        Expression.stop("metro", PoiIcons.STOP_METRO_IMG),
+                                    ),
+                                ),
+                            ),
                         ),
                     ),
                     PropertyFactory.iconSize(stopSize),
-                    // The flock pattern (2026-07-20, car-screen "icons bump into the text" report):
-                    // the badge never yields itself (allowOverlap), but with ignorePlacement TRUE it
-                    // also never claimed a collision box, so later-placed labels (ambient POI names,
-                    // street names) printed straight under/over it. ignorePlacement FALSE keeps the
-                    // badge always-drawn while text finds a clear spot around it.
-                    PropertyFactory.iconAllowOverlap(true),
+                    PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
+                    PropertyFactory.iconAllowOverlap(false),
                     PropertyFactory.iconIgnorePlacement(false),
                     PropertyFactory.iconPadding(2f),
-                    PropertyFactory.textField(Expression.get("name")),
+                    PropertyFactory.textField(
+                        Expression.switchCase(
+                            Expression.has("icon_id_compact"), Expression.literal(""),
+                            Expression.get("name"),
+                        ),
+                    ),
                     PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
                     PropertyFactory.textSize(10.5f),
                     PropertyFactory.textOptional(true),
@@ -7393,27 +7454,11 @@ PropertyFactory.iconPadding(2f),
                     PropertyFactory.textColor("#7f8ba0"),
                     PropertyFactory.textHaloColor("#0e1626"),
                     PropertyFactory.textHaloWidth(1.1f),
-                    // Google-style: bare bus badges, their NAMES only from z17 (user 2026-07-13) -
-                    // a stop every block meant a wall of gray text at street zoom. Opacity step,
-                    // not a second layer: the label still participates in collision (textOptional
-                    // keeps the icon when a name can't fit), it's just invisible until close. A
-                    // station's name shows with its badge (issue #999).
-                    PropertyFactory.textOpacity(
-                        Expression.step(
-                            Expression.zoom(),
-                            Expression.match(Expression.get("kind"), Expression.literal(0f), Expression.stop("train", 1f), Expression.stop("metro", 1f)),
-                            Expression.stop(17f, 1f),
-                        ),
-                    ),
                 )
             },
         )
     }
-    // Rail and subway stations from the basemap tiles, from z13 (issue #999). Liberty's own
-    // poi_transit layer matches a "rail" class the tiles never carry (they say "railway"), so no
-    // station was drawn below the stop badges' street zoom. Under the stop layer and above the
-    // ambient places, so a station wins a crowded corner over a shop or a landmark; it steps aside
-    // where the stop layer has stations of its own (applyData), and a tap opens it as a stop.
+    // Rail and subway stations from the basemap tiles, from z13 (issue #999).
     if (style.getLayer(OSM_STATIONS_LAYER) == null) basemapSrc(style)?.let { src ->
         val metro = Expression.literal(PoiIcons.STOP_METRO_IMG)
         val stations = SymbolLayer(OSM_STATIONS_LAYER, src).withSourceLayer("poi").apply {
@@ -7427,8 +7472,6 @@ PropertyFactory.iconPadding(2f),
                     ),
                 ),
                 PropertyFactory.iconSize(osmStationSize(1f)),
-                // The busier station first: two points for one station (the Underground and the
-                // main line) collide, and the first placed is the one kept.
                 PropertyFactory.symbolSortKey(Expression.coalesce(Expression.toNumber(Expression.get("rank")), Expression.literal(99))),
                 PropertyFactory.iconPadding(2f),
                 PropertyFactory.textField(osmStationTextField()),
@@ -7444,6 +7487,114 @@ PropertyFactory.iconPadding(2f),
             )
         }
         style.place(stations, MapLayerOrder.osmStations(StyleStack(style)))
+    }
+    // Recorrido de colectivo (Transporte YA) - Traza punteada elegante y no invasiva
+    if (style.getSource(BUS_ROUTE_SRC) == null) {
+        style.addSource(GeoJsonSource(BUS_ROUTE_SRC, GeoJsonOptions().withMaxZoom(14)))
+        val casing = LineLayer(BUS_ROUTE_CASING_LAYER, BUS_ROUTE_SRC).apply {
+            setProperties(
+                PropertyFactory.lineColor("#33000000"),
+                PropertyFactory.lineWidth(
+                    Expression.interpolate(
+                        Expression.linear(), Expression.zoom(),
+                        Expression.stop(10f, 3.2f), Expression.stop(16f, 5.8f)
+                    )
+                ),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            )
+        }
+        val routeLine = LineLayer(BUS_ROUTE_LAYER, BUS_ROUTE_SRC).apply {
+            setProperties(
+                PropertyFactory.lineColor(Expression.coalesce(Expression.get("color"), Expression.literal("#007AFF"))),
+                PropertyFactory.lineWidth(
+                    Expression.interpolate(
+                        Expression.linear(), Expression.zoom(),
+                        Expression.stop(10f, 2.2f), Expression.stop(16f, 4.2f)
+                    )
+                ),
+                PropertyFactory.lineDasharray(arrayOf(0.1f, 1.8f)),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            )
+        }
+        if (style.getLayer(ROUTE_LAYER) != null) {
+            style.addLayerBelow(casing, ROUTE_LAYER)
+            style.addLayerAbove(routeLine, BUS_ROUTE_CASING_LAYER)
+        } else {
+            style.addLayer(casing)
+            style.addLayer(routeLine)
+        }
+    }
+    // Capa de traza del colectivo esperado a la parada - Punteada suave
+    if (style.getSource(EXPECTED_BUS_TRACE_SRC) == null) {
+        style.addSource(GeoJsonSource(EXPECTED_BUS_TRACE_SRC, GeoJsonOptions().withMaxZoom(14)))
+        val traceCasing = LineLayer(EXPECTED_BUS_TRACE_CASING_LAYER, EXPECTED_BUS_TRACE_SRC).apply {
+            setProperties(
+                PropertyFactory.lineColor("#80FFFFFF"),
+                PropertyFactory.lineWidth(
+                    Expression.interpolate(
+                        Expression.linear(), Expression.zoom(),
+                        Expression.stop(10f, 4.0f), Expression.stop(16f, 6.5f)
+                    )
+                ),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            )
+        }
+        val traceLine = LineLayer(EXPECTED_BUS_TRACE_LAYER, EXPECTED_BUS_TRACE_SRC).apply {
+            setProperties(
+                PropertyFactory.lineColor("#00C853"),
+                PropertyFactory.lineWidth(
+                    Expression.interpolate(
+                        Expression.linear(), Expression.zoom(),
+                        Expression.stop(10f, 2.4f), Expression.stop(16f, 4.2f)
+                    )
+                ),
+                PropertyFactory.lineDasharray(arrayOf(0.1f, 1.8f)),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            )
+        }
+        if (style.getLayer(BUS_ROUTE_LAYER) != null) {
+            style.addLayerAbove(traceCasing, BUS_ROUTE_LAYER)
+            style.addLayerAbove(traceLine, EXPECTED_BUS_TRACE_CASING_LAYER)
+        } else {
+            style.addLayer(traceCasing)
+            style.addLayer(traceLine)
+        }
+    }
+    // Capa de colectivos en tiempo real (Transporte YA) - Credencial / Badge con rumbo oficial
+    if (style.getSource(LIVE_BUSES_SRC) == null) {
+        style.addSource(GeoJsonSource(LIVE_BUSES_SRC, GeoJsonOptions().withMaxZoom(14)))
+        // 1. Capa inferior: Brújula / disco direccional centrado en el GPS, rota en GPU con el rumbo y el mapa
+        style.addLayer(
+            SymbolLayer(LIVE_BUSES_ARROW_LAYER, LIVE_BUSES_SRC).apply {
+                setMinZoom(10.5f)
+                setProperties(
+                    PropertyFactory.iconImage(Expression.get("arrow_icon_id")),
+                    PropertyFactory.iconAnchor(Property.ICON_ANCHOR_CENTER),
+                    PropertyFactory.iconRotate(Expression.get("bearing")),
+                    PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+                    PropertyFactory.iconAllowOverlap(true),
+                    PropertyFactory.iconIgnorePlacement(true),
+                )
+            },
+        )
+        // 2. Capa superior: Pastilla con línea y ramal [ 152 | A ], siempre horizontal (VIEWPORT) flotando sobre el disco
+        style.addLayerAbove(
+            SymbolLayer(LIVE_BUSES_LAYER, LIVE_BUSES_SRC).apply {
+                setMinZoom(10.5f)
+                setProperties(
+                    PropertyFactory.iconImage(Expression.get("badge_icon_id")),
+                    PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
+                    PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT),
+                    PropertyFactory.iconAllowOverlap(true),
+                    PropertyFactory.iconIgnorePlacement(true),
+                )
+            },
+            LIVE_BUSES_ARROW_LAYER,
+        )
     }
     if (style.getSource(ACCURACY_SRC) == null) {
         style.addSource(GeoJsonSource(ACCURACY_SRC, GeoJsonOptions().withMaxZoom(14)))
@@ -9062,12 +9213,6 @@ private fun ensureTransit(style: Style, on: Boolean, metro: Boolean = true, trai
                         Expression.literal(TRANSIT_RAIL),
                     ),
                 ),
-                PropertyFactory.lineWidth(
-                    Expression.interpolate(
-                        Expression.linear(), Expression.zoom(),
-                        Expression.stop(8, 1.0f), Expression.stop(13, 2.4f), Expression.stop(16, 4.2f),
-                    ),
-                ),
                 PropertyFactory.lineOpacity(0.9f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
@@ -9079,6 +9224,7 @@ private fun ensureTransit(style: Style, on: Boolean, metro: Boolean = true, trai
     } else if (!on && present) {
         runCatching { style.removeLayer(TRANSIT_LAYER) }
     }
+    ensureTyTransitNetwork(style, on)
 }
 
 // Transit lines go above the basemap's top road or bridge layer (MapLayerOrder.transit): under the
@@ -9272,6 +9418,73 @@ private fun ensureTransitLabels(style: Style, lines: List<app.vela.core.data.tra
     style.place(layer, MapLayerOrder.transitLabels(StyleStack(style)))
 }
 
+private fun ensureTyTransitNetwork(style: Style, on: Boolean) {
+    if (on) {
+        if (style.getSource(TRANSIT_NETWORK_SRC) == null) {
+            style.addSource(GeoJsonSource(TRANSIT_NETWORK_SRC))
+            val casing = LineLayer(TRANSIT_NETWORK_CASING_LAYER, TRANSIT_NETWORK_SRC).apply {
+                setMinZoom(10.5f)
+                setProperties(
+                    PropertyFactory.lineColor("#33000000"),
+                    PropertyFactory.lineWidth(
+                        Expression.interpolate(
+                            Expression.linear(), Expression.zoom(),
+                            Expression.stop(11f, 4.5f), Expression.stop(15f, 7.5f)
+                        )
+                    ),
+                    PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                    PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+                )
+            }
+            val line = LineLayer(TRANSIT_NETWORK_LAYER, TRANSIT_NETWORK_SRC).apply {
+                setMinZoom(10.5f)
+                setProperties(
+                    PropertyFactory.lineColor(Expression.coalesce(Expression.get("color"), Expression.literal("#0072BC"))),
+                    PropertyFactory.lineWidth(
+                        Expression.interpolate(
+                            Expression.linear(), Expression.zoom(),
+                            Expression.stop(11f, 3.0f), Expression.stop(15f, 5.0f)
+                        )
+                    ),
+                    PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                    PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+                )
+            }
+            val label = SymbolLayer(TRANSIT_NETWORK_LABEL_LAYER, TRANSIT_NETWORK_SRC).apply {
+                setMinZoom(11.5f)
+                setProperties(
+                    PropertyFactory.symbolPlacement(Property.SYMBOL_PLACEMENT_LINE),
+                    PropertyFactory.symbolSpacing(250f),
+                    PropertyFactory.textField(Expression.coalesce(Expression.get("line_name"), Expression.literal(""))),
+                    PropertyFactory.textFont(arrayOf("Noto Sans Bold")),
+                    PropertyFactory.textSize(11.0f),
+                    PropertyFactory.textColor("#ffffff"),
+                    PropertyFactory.textHaloColor(Expression.coalesce(Expression.get("color"), Expression.literal("#0072BC"))),
+                    PropertyFactory.textHaloWidth(2.5f),
+                    PropertyFactory.textKeepUpright(true),
+                    PropertyFactory.textAllowOverlap(false),
+                    PropertyFactory.textIgnorePlacement(false),
+                )
+            }
+            val anchor = style.getLayer(TRANSIT_STOPS_LAYER)?.id ?: style.layers.firstOrNull { it is SymbolLayer }?.id
+            if (anchor != null) {
+                style.addLayerBelow(casing, anchor)
+                style.addLayerBelow(line, anchor)
+                style.addLayerBelow(label, anchor)
+            } else {
+                style.addLayer(casing)
+                style.addLayer(line)
+                style.addLayer(label)
+            }
+        }
+    } else {
+        runCatching { style.removeLayer(TRANSIT_NETWORK_LABEL_LAYER) }
+        runCatching { style.removeLayer(TRANSIT_NETWORK_LAYER) }
+        runCatching { style.removeLayer(TRANSIT_NETWORK_CASING_LAYER) }
+        runCatching { style.removeSource(TRANSIT_NETWORK_SRC) }
+    }
+}
+
 private const val SAT_SRC = "vela-sat-src"
 private const val SAT_LAYER = "vela-sat"
 private const val SAT_ROADS_LAYER = "vela-sat-roads"
@@ -9456,9 +9669,10 @@ private fun ensureTransitPreview(style: Style, itin: app.vela.core.model.Transit
             PropertyFactory.lineWidth(
                 Expression.interpolate(
                     Expression.linear(), Expression.zoom(),
-                    Expression.stop(10f, 4f), Expression.stop(16f, 9f),
+                    Expression.stop(10f, 2.6f), Expression.stop(16f, 4.8f),
                 ),
             ),
+            PropertyFactory.lineDasharray(arrayOf(2.2f, 1.8f)),
             PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
             PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
         )
@@ -11489,6 +11703,11 @@ private fun applyData(
     trafficControls: List<app.vela.core.data.TrafficControl>,
     flockCameras: List<app.vela.core.data.AlprCamera>,
     speedCameras: List<app.vela.core.data.SpeedCamera>,
+    liveBuses: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition> = emptyList(),
+    busRouteSegments: List<List<LatLng>> = emptyList(),
+    busRouteColor: String? = null,
+    busRouteSegmentColors: List<String> = emptyList(),
+    expectedBusTrace: List<LatLng> = emptyList(),
     transitStops: List<app.vela.core.data.transit.Transitous.MapStop>,
     me: LatLng?,
     bearing: Float?,
@@ -11503,6 +11722,8 @@ private fun applyData(
     savedPins: List<SavedPin> = emptyList(),
     poisEnabled: Boolean = true,
     svPose: DoubleArray? = null, // Street View pose [lat, lng, compassYawDeg]; null = viewer closed
+    tyTransitLines: List<app.vela.core.data.transporteya.TransporteYaClient.TransitNetworkLine> = emptyList(),
+    transitOn: Boolean = false,
 ) {
     // A GPX track ride (TrackRide): a route that ends at the loaded track is drawn with the solid
     // line, not the walk/bike dots, and the whole track stays drawn under it, after arrival too.
@@ -11956,12 +12177,21 @@ private fun applyData(
         lastAppliedSpeedCams = speedCameras
     }
 
-    // Canonical GTFS stops (Transitous). Feature index -> the VM's stop list for the tap handler.
+    // Canonical GTFS stops (Transitous / Transporte YA). Feature index -> the VM's stop list for the tap handler.
     if (transitStops != lastAppliedTransitStops) {
+        if (style.getImage(TRANSIT_STOP_IMG) == null) style.addImage(TRANSIT_STOP_IMG, transitStopBitmap())
         val stopsFc = FeatureCollection.fromFeatures(
             transitStops.mapIndexed { i, st ->
+                val iconId = StationMarkerFactory.getIconId(st)
+                if (style.getImage(iconId) == null) {
+                    val bmp = StationMarkerFactory.getBitmap(context, st)
+                    style.addImage(iconId, bmp)
+                }
                 Feature.fromGeometry(Point.fromLngLat(st.lon, st.lat)).apply {
                     addNumberProperty(TRANSIT_STOP_INDEX_PROP, i)
+                    addStringProperty("icon_id", iconId)
+                    addStringProperty("icon_id_extended", iconId)
+                    addStringProperty("icon_id_compact", if (st.isSubte || st.isTren) iconId else TRANSIT_STOP_IMG)
                     addStringProperty("name", st.name)
                     addStringProperty("kind", stopKind(st.modes))
                 }
@@ -11969,6 +12199,64 @@ private fun applyData(
         )
         style.getSourceAs<GeoJsonSource>(TRANSIT_STOPS_SRC)?.setGeoJson(stopsFc)
         lastAppliedTransitStops = transitStops
+    }
+
+    // Red de Subtes y Trenes (Transporte YA)
+    if (tyTransitLines != lastAppliedTransitLines || transitOn != lastAppliedTransitOn) {
+        val features = if (transitOn) {
+            tyTransitLines.filter { it.points.size >= 2 }.map { line ->
+                Feature.fromGeometry(LineString.fromLngLats(line.points.map { Point.fromLngLat(it.lng, it.lat) })).apply {
+                    addStringProperty("color", line.colorHex)
+                    addStringProperty("line_name", line.name)
+                }
+            }
+        } else emptyList()
+        style.getSourceAs<GeoJsonSource>(TRANSIT_NETWORK_SRC)?.setGeoJson(FeatureCollection.fromFeatures(features))
+        lastAppliedTransitLines = tyTransitLines
+        lastAppliedTransitOn = transitOn
+    }
+
+    // Recorrido de colectivo (Transporte YA)
+    if (busRouteSegments != lastAppliedBusRouteSegments ||
+        busRouteColor != lastAppliedBusRouteColor ||
+        busRouteSegmentColors != lastAppliedBusRouteSegmentColors
+    ) {
+        val features = busRouteSegments.mapIndexedNotNull { idx, seg ->
+            if (seg.size < 2) null
+            else Feature.fromGeometry(LineString.fromLngLats(seg.map { Point.fromLngLat(it.lng, it.lat) })).apply {
+                val segColor = busRouteSegmentColors.getOrNull(idx)?.takeIf { it.isNotBlank() }
+                    ?: busRouteColor
+                    ?: "#007AFF"
+                addStringProperty("color", segColor)
+            }
+        }
+        style.getSourceAs<GeoJsonSource>(BUS_ROUTE_SRC)?.setGeoJson(FeatureCollection.fromFeatures(features))
+        lastAppliedBusRouteSegments = busRouteSegments
+        lastAppliedBusRouteColor = busRouteColor
+        lastAppliedBusRouteSegmentColors = busRouteSegmentColors
+    }
+
+    // Colectivos en tiempo real (Transporte YA) - Filtrado ultraperformante por viewport
+    currentLiveBuses = liveBuses
+    currentMapContext = context
+    currentMapLibreMap = map
+    currentStyleRef = style
+
+    if (liveBuses !== lastAppliedLiveBusesRaw) {
+        lastAppliedLiveBusesRaw = liveBuses
+        updateLiveBusesInViewport(map, style, context, liveBuses)
+    }
+
+    // Traza del colectivo esperado a la parada
+    if (expectedBusTrace != lastAppliedExpectedBusTrace) {
+        if (expectedBusTrace.size >= 2) {
+            val pts = expectedBusTrace.map { Point.fromLngLat(it.lng, it.lat) }
+            val feat = Feature.fromGeometry(LineString.fromLngLats(pts))
+            style.getSourceAs<GeoJsonSource>(EXPECTED_BUS_TRACE_SRC)?.setGeoJson(FeatureCollection.fromFeatures(listOf(feat)))
+        } else {
+            style.getSourceAs<GeoJsonSource>(EXPECTED_BUS_TRACE_SRC)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        }
+        lastAppliedExpectedBusTrace = expectedBusTrace
     }
     // While the canonical layer has coverage here, hide the basemap's own OSM bus icons (class
     // "bus" in poi_transit) so the same stop can't draw twice at slightly different corners;
@@ -12556,13 +12844,6 @@ internal fun speedCamBitmap(): Bitmap {
     return bmp
 }
 
-/** Canonical GTFS stop badge: a small blue circle with a white bus glyph, the same marker
- *  language as the ALPR badge but round + transit-blue so it reads as a stop, not a POI. */
-/** The badge a stop wears: "train" when a train calls there, else "metro" when a subway, tram or
- *  light rail does, else "bus". */
-/** The stop badges' size by zoom; [sc] scales it for the car screen. A station is drawn larger
- *  than a bus stop, about the size of a place icon (issue #999: at a quarter larger it was still
- *  too small to find), and the same size as the basemap's stations below it. */
 private fun transitStopSize(sc: Float): Expression {
     fun bySize(bus: Float, station: Float) = Expression.match(
         Expression.get("kind"), Expression.literal(bus * sc),
@@ -12576,7 +12857,6 @@ private fun transitStopSize(sc: Float): Expression {
     )
 }
 
-/** The basemap stations' size by zoom, meeting the stop layer's stations at z15. */
 private fun osmStationSize(sc: Float): Expression = Expression.interpolate(
     Expression.linear(), Expression.zoom(),
     Expression.stop(13f, 1.1f * sc),
@@ -12584,8 +12864,6 @@ private fun osmStationSize(sc: Float): Expression = Expression.interpolate(
     Expression.stop(17f, 1.6f * sc),
 )
 
-/** Which basemap stations are drawn: rail and subway stations (not their entrances or tram stops,
- *  which are as dense as bus stops), by the stop settings; none where [covered] by the stop layer. */
 private fun osmStationsFilter(covered: Boolean): Expression {
     val subs = (if (app.vela.ui.TransitLayer.stopMetro.value) listOf("subway", "light_rail", "monorail") else emptyList()) +
         (if (app.vela.ui.TransitLayer.stopTrain.value) listOf("station", "halt") else emptyList())
@@ -12596,9 +12874,6 @@ private fun osmStationsFilter(covered: Boolean): Expression {
     )
 }
 
-/** A basemap station's name from z14, in the label language; the bare badge at z13. A name already
- *  in the reader's script is kept as it is: OSM's English name for a station is often the
- *  encyclopedia title ("Baker Street tube station") where the sign says "Baker Street". */
 private fun osmStationTextField(): Expression {
     val label = placeLabelTextField(line = false)
     val name = if (!uiWantsLatinLabels()) label else Expression.switchCase(
@@ -12617,22 +12892,762 @@ internal fun stopKind(modes: List<String>): String {
     }
 }
 
+/**
+ * Generador de marcadores de colectivos estilo Transporte YA:
+ * - Insignia horizontal compuesta:
+ *   - Lado izquierdo: pastilla redondeada con fondo del color característico de la línea y número en blanco negrita.
+ *   - Lado derecho: pastilla blanca con borde sutil y letra identificatoria del ramal en oscuro negrita.
+ * - Brújula direccional adherida debajo: círculo relleno con el color de la línea y flecha blanca orientada según el rumbo real.
+ */
+internal object BusMarkerFactory {
+    private val arrowCache = android.util.LruCache<String, Bitmap>(30)
+    private val badgeCache = android.util.LruCache<String, Bitmap>(300)
+
+    fun getArrow(context: Context, colorHex: String): Bitmap {
+        val cleanColor = colorHex.trim().ifBlank { "#0079EF" }
+        arrowCache.get(cleanColor)?.let { return it }
+
+        val bmp = createArrowBitmap(context, cleanColor)
+        arrowCache.put(cleanColor, bmp)
+        return bmp
+    }
+
+    fun getBadge(
+        context: Context,
+        linea: String,
+        ramal: String?,
+        colorHex: String
+    ): Bitmap {
+        val cleanLine = linea.trim()
+        val cleanRamal = ramal?.trim()?.takeIf { it.isNotBlank() }
+        val key = "${cleanLine}_${cleanRamal.orEmpty()}_$colorHex"
+        badgeCache.get(key)?.let { return it }
+
+        val bmp = createBadgeBitmap(context, cleanLine, cleanRamal, colorHex)
+        badgeCache.put(key, bmp)
+        return bmp
+    }
+
+    private fun createArrowBitmap(context: Context, colorHex: String): Bitmap {
+        val density = context.resources.displayMetrics.density
+        val scale = density.coerceIn(1.5f, 3.5f)
+
+        val discD = 18f * scale
+        val discR = discD / 2f
+        val pad = 3f * scale
+        val totalSize = (discD + pad * 2f).toInt()
+
+        val bitmap = Bitmap.createBitmap(totalSize, totalSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val cx = totalSize / 2f
+        val cy = totalSize / 2f
+
+        // Sombra suave del disco
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x44000000
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy + 1f * scale, discR + 0.5f, shadowPaint)
+
+        // Relleno del disco con el color de la línea
+        val parsedColor = runCatching { Color.parseColor(colorHex) }.getOrDefault(Color.parseColor("#0079EF"))
+        val discPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = parsedColor
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, discR, discPaint)
+
+        // Borde blanco exterior
+        val discBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 1.6f * scale
+        }
+        canvas.drawCircle(cx, cy, discR, discBorder)
+
+        // Flecha direccional blanca apuntando al NORTE (UP / 0°).
+        // MapLibre se encarga de rotarla directamente en la GPU con iconRotate(get("bearing"))
+        val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val arrowLen = discR * 0.72f
+        val arrowW = discR * 0.48f
+        val arrowPath = Path().apply {
+            moveTo(cx, cy - arrowLen)
+            lineTo(cx + arrowW, cy + arrowLen * 0.5f)
+            lineTo(cx, cy + arrowLen * 0.15f)
+            lineTo(cx - arrowW, cy + arrowLen * 0.5f)
+            close()
+        }
+        canvas.drawPath(arrowPath, arrowPaint)
+
+        return bitmap
+    }
+
+    private fun createBadgeBitmap(
+        context: Context,
+        linea: String,
+        ramal: String?,
+        colorHex: String
+    ): Bitmap {
+        val density = context.resources.displayMetrics.density
+        val scale = density.coerceIn(1.5f, 3.5f)
+
+        val badgeH = 26f * scale
+        val radius = 6.5f * scale
+        val discR = 9f * scale
+        val gap = 1.5f * scale
+
+        val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 14f * scale
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val ramalPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#102033")
+            textSize = 13f * scale
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+
+        val parsedColor = runCatching { Color.parseColor(colorHex) }.getOrDefault(Color.parseColor("#0079EF"))
+        val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = parsedColor
+            style = Paint.Style.FILL
+        }
+        val whitePillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#B0B8C4")
+            style = Paint.Style.STROKE
+            strokeWidth = 1f * scale
+        }
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x44000000
+            style = Paint.Style.FILL
+        }
+
+        val lineBounds = Rect()
+        linePaint.getTextBounds(linea, 0, linea.length, lineBounds)
+        val lineTextW = lineBounds.width().toFloat()
+        val linePillW = maxOf(lineTextW + 12f * scale, 24f * scale)
+
+        var ramalPillW = 0f
+        if (!ramal.isNullOrBlank()) {
+            val ramalBounds = Rect()
+            ramalPaint.getTextBounds(ramal, 0, ramal.length, ramalBounds)
+            val ramalTextW = ramalBounds.width().toFloat()
+            ramalPillW = maxOf(ramalTextW + 10f * scale, 18f * scale)
+        }
+
+        val badgeW = linePillW + ramalPillW
+
+        // El bitmap del badge incluye un margen inferior transparente igual a (discR + gap).
+        // Al anclarlo en ICON_ANCHOR_BOTTOM en el punto (lat, lng), la pastilla flota de forma
+        // perfecta sobre la brújula y permanece 100% horizontal mediante ICON_ROTATION_ALIGNMENT_VIEWPORT.
+        val bottomMargin = discR + gap
+        val totalW = (badgeW + 6f * scale).toInt()
+        val totalH = (badgeH + bottomMargin + 4f * scale).toInt()
+
+        val bitmap = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+
+        val bx = (totalW - badgeW) / 2f
+        val by = totalH - bottomMargin - badgeH
+
+        // Sombra de la pastilla
+        val shadowRect = RectF(bx - 0.5f, by + 0.5f, bx + badgeW + 0.5f, by + badgeH + 2f)
+        canvas.drawRoundRect(shadowRect, radius + 1f, radius + 1f, shadowPaint)
+
+        if (ramalPillW > 0f) {
+            // Fondo blanco del ramal (lado derecho)
+            val fullRect = RectF(bx, by, bx + badgeW, by + badgeH)
+            canvas.drawRoundRect(fullRect, radius, radius, whitePillPaint)
+            canvas.drawRoundRect(fullRect, radius, radius, strokePaint)
+
+            // Pastilla izquierda de color de la línea
+            val leftPillPath = Path().apply {
+                val r = RectF(bx, by, bx + linePillW, by + badgeH)
+                addRoundRect(
+                    r,
+                    floatArrayOf(radius, radius, 0f, 0f, 0f, 0f, radius, radius),
+                    Path.Direction.CW
+                )
+            }
+            canvas.drawPath(leftPillPath, badgePaint)
+
+            // Texto del ramal
+            val ramalX = bx + linePillW + ramalPillW / 2f
+            val ramalY = by + (badgeH / 2f) - ((ramalPaint.descent() + ramalPaint.ascent()) / 2f)
+            canvas.drawText(ramal ?: "", ramalX, ramalY, ramalPaint)
+        } else {
+            // Pastilla completa con el color de la línea
+            val fullRect = RectF(bx, by, bx + badgeW, by + badgeH)
+            canvas.drawRoundRect(fullRect, radius, radius, badgePaint)
+            val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0x80FFFFFF.toInt()
+                style = Paint.Style.STROKE
+                strokeWidth = 1f * scale
+            }
+            canvas.drawRoundRect(fullRect, radius, radius, border)
+        }
+
+        // Texto del número de línea
+        val lineX = bx + linePillW / 2f
+        val lineY = by + (badgeH / 2f) - ((linePaint.descent() + linePaint.ascent()) / 2f)
+        canvas.drawText(linea, lineX, lineY, linePaint)
+
+        return bitmap
+    }
+}
+
+private fun updateLiveBusesInViewport(
+    map: org.maplibre.android.maps.MapLibreMap,
+    style: Style,
+    context: android.content.Context,
+    liveBuses: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition>
+) {
+    if (liveBuses.isEmpty()) {
+        style.getSourceAs<GeoJsonSource>(LIVE_BUSES_SRC)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        return
+    }
+
+    // Se cargan todas las unidades activas directamente en MapLibre GL sin recorte artificial (take 250),
+    // permitiendo que el hardware GPU gestione el viewport de forma continua mientras el usuario scrollea,
+    // evitando desapariciones de líneas o pop-in retardado al frenar la cámara.
+    val features = liveBuses.mapNotNull { b ->
+        if (b.latitude == 0.0 && b.longitude == 0.0) return@mapNotNull null
+        val line = b.displayLine.ifBlank { "?" }
+        val ramal = b.displayRamal
+        val color = b.color?.takeIf { it.isNotBlank() } ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(line)
+        val bearing = (b.bearing + 180f) % 360f
+
+        val arrowIconId = "ty_arrow_$color"
+        val badgeIconId = "ty_badge_${line}_${ramal.orEmpty()}_$color"
+
+        if (style.getImage(arrowIconId) == null) {
+            val arrowBmp = BusMarkerFactory.getArrow(context, color)
+            style.addImage(arrowIconId, arrowBmp)
+        }
+        if (style.getImage(badgeIconId) == null) {
+            val badgeBmp = BusMarkerFactory.getBadge(context, line, ramal, color)
+            style.addImage(badgeIconId, badgeBmp)
+        }
+
+        Feature.fromGeometry(Point.fromLngLat(b.longitude, b.latitude)).apply {
+            addStringProperty("arrow_icon_id", arrowIconId)
+            addStringProperty("badge_icon_id", badgeIconId)
+            addStringProperty("linea", line)
+            addStringProperty("ramal", ramal ?: "")
+            addStringProperty("interno", b.displayInterno ?: "")
+            addNumberProperty("bearing", bearing)
+            addNumberProperty("speed", b.speed)
+            addStringProperty("id", b.id)
+        }
+    }
+    style.getSourceAs<GeoJsonSource>(LIVE_BUSES_SRC)?.setGeoJson(FeatureCollection.fromFeatures(features))
+}
+
+internal object StationMarkerFactory {
+    private val cache = android.util.LruCache<String, Bitmap>(500)
+
+    fun getIconId(st: app.vela.core.data.transit.Transitous.MapStop): String {
+        return when {
+            st.isSubte -> "subte_${st.lineas.firstOrNull() ?: "S"}_${st.name.hashCode()}_${st.isMajorHub}"
+            st.isTren -> "tren_${st.lineas.firstOrNull() ?: "T"}_${st.name.hashCode()}_${st.isMajorHub}"
+            st.lineas.isNotEmpty() -> "bus_pin_${st.lineas.take(4).joinToString("_")}_${st.lineas.size}"
+            else -> TRANSIT_STOP_IMG
+        }
+    }
+
+    fun getBitmap(context: Context, st: app.vela.core.data.transit.Transitous.MapStop): Bitmap {
+        val id = getIconId(st)
+        if (id == TRANSIT_STOP_IMG) return transitStopBitmap()
+        cache.get(id)?.let { return it }
+        val bmp = createBitmap(context, st)
+        cache.put(id, bmp)
+        return bmp
+    }
+
+    private data class ParsedLine(val line: String, val ramal: String?)
+
+    private fun parseLine(raw: String): ParsedLine {
+        val trimmed = raw.trim()
+        val match = Regex("^([0-9]{1,4})\\s*([A-Za-z0-9])?$").find(trimmed)
+        return if (match != null) {
+            val l = match.groupValues[1]
+            val r = match.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() }
+            ParsedLine(l, r)
+        } else {
+            ParsedLine(trimmed, null)
+        }
+    }
+
+    private fun isLightColor(colorInt: Int): Boolean {
+        val r = Color.red(colorInt)
+        val g = Color.green(colorInt)
+        val b = Color.blue(colorInt)
+        return (0.299 * r + 0.587 * g + 0.114 * b) > 180.0
+    }
+
+    private fun createBitmap(context: Context, st: app.vela.core.data.transit.Transitous.MapStop): Bitmap {
+        val density = context.resources.displayMetrics.density
+        val scale = density.coerceIn(1.5f, 3.5f)
+
+        if (st.isSubte) {
+            val letter = st.lineas.firstOrNull() ?: "S"
+            val stationName = st.name.trim()
+            val color = try {
+                Color.parseColor(st.lineColorHex ?: "#00A8E1")
+            } catch (_: Exception) {
+                0xFF00A8E1.toInt()
+            }
+            val isHub = st.isMajorHub
+
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = 0xFF111827.toInt()
+                textSize = 11.5f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val textWidth = textPaint.measureText(stationName)
+            val circleDiameter = 17f * scale
+            val padX = 6f * scale
+            val h = 24f * scale
+            val w = padX + circleDiameter + padX * 0.8f + textWidth + padX * 1.5f
+            val stemH = 5f * scale
+            val stemHalfW = 4.5f * scale
+
+            val totalW = (w + 8f * scale).toInt()
+            val totalH = (h + stemH + 5f * scale).toInt()
+            val bmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            val left = (totalW - w) / 2f
+            val top = 2f * scale
+            val bottom = top + h
+            val cx = totalW / 2f
+            val tipY = bottom + stemH
+
+            val r = 12f * scale
+            val path = Path().apply {
+                moveTo(left + r, top)
+                lineTo(left + w - r, top)
+                quadTo(left + w, top, left + w, top + r)
+                lineTo(left + w, bottom - r)
+                quadTo(left + w, bottom, left + w - r, bottom)
+                lineTo(cx + stemHalfW, bottom)
+                lineTo(cx, tipY)
+                lineTo(cx - stemHalfW, bottom)
+                lineTo(left + r, bottom)
+                quadTo(left, bottom, left, bottom - r)
+                lineTo(left, top + r)
+                quadTo(left, top, left + r, top)
+                close()
+            }
+
+            val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = 0x2E000000
+                style = Paint.Style.FILL
+            }
+            c.save()
+            c.translate(0f, 1.5f * scale)
+            c.drawPath(path, shadow)
+            c.restore()
+
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = Color.WHITE
+                style = Paint.Style.FILL
+            }
+            c.drawPath(path, bgPaint)
+
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = if (isHub) 0xFFF59E0B.toInt() else color
+                style = Paint.Style.STROKE
+                strokeWidth = if (isHub) 2.2f * scale else 1.2f * scale
+            }
+            c.drawPath(path, borderPaint)
+
+            val circleX = left + padX + circleDiameter / 2f
+            val circleY = top + h / 2f
+            val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                style = Paint.Style.FILL
+            }
+            c.drawCircle(circleX, circleY, circleDiameter / 2f, circlePaint)
+
+            val letterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = if (color == 0xFFF8C300.toInt()) Color.BLACK else Color.WHITE
+                textSize = 10.5f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            val letterY = circleY - (letterPaint.descent() + letterPaint.ascent()) / 2f
+            c.drawText(letter, circleX, letterY, letterPaint)
+
+            val textX = left + padX + circleDiameter + padX * 0.8f
+            val textY = top + h / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+            c.drawText(stationName, textX, textY, textPaint)
+
+            return bmp
+        }
+
+        if (st.isTren) {
+            val stationName = st.name.trim()
+            val color = try {
+                Color.parseColor(st.lineColorHex ?: "#0072BC")
+            } catch (_: Exception) {
+                0xFF0072BC.toInt()
+            }
+            val isHub = st.isMajorHub
+
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = 0xFF111827.toInt()
+                textSize = 11.5f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val textWidth = textPaint.measureText(stationName)
+            val iconW = 15f * scale
+            val padX = 6f * scale
+            val h = 24f * scale
+            val w = padX + iconW + padX * 0.8f + textWidth + padX * 1.5f
+            val stemH = 5f * scale
+            val stemHalfW = 4.5f * scale
+
+            val totalW = (w + 8f * scale).toInt()
+            val totalH = (h + stemH + 5f * scale).toInt()
+            val bmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            val left = (totalW - w) / 2f
+            val top = 2f * scale
+            val bottom = top + h
+            val cx = totalW / 2f
+            val tipY = bottom + stemH
+
+            val r = 12f * scale
+            val path = Path().apply {
+                moveTo(left + r, top)
+                lineTo(left + w - r, top)
+                quadTo(left + w, top, left + w, top + r)
+                lineTo(left + w, bottom - r)
+                quadTo(left + w, bottom, left + w - r, bottom)
+                lineTo(cx + stemHalfW, bottom)
+                lineTo(cx, tipY)
+                lineTo(cx - stemHalfW, bottom)
+                lineTo(left + r, bottom)
+                quadTo(left, bottom, left, bottom - r)
+                lineTo(left, top + r)
+                quadTo(left, top, left + r, top)
+                close()
+            }
+
+            val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = 0x2E000000
+                style = Paint.Style.FILL
+            }
+            c.save()
+            c.translate(0f, 1.5f * scale)
+            c.drawPath(path, shadow)
+            c.restore()
+
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = Color.WHITE
+                style = Paint.Style.FILL
+            }
+            c.drawPath(path, bgPaint)
+
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = if (isHub) 0xFFF59E0B.toInt() else color
+                style = Paint.Style.STROKE
+                strokeWidth = if (isHub) 2.2f * scale else 1.2f * scale
+            }
+            c.drawPath(path, borderPaint)
+
+            val trainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
+            val trainRect = RectF(left + padX, top + 5f * scale, left + padX + 13f * scale, top + 19f * scale)
+            c.drawRoundRect(trainRect, 2.5f * scale, 2.5f * scale, trainPaint)
+            val winPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = Color.WHITE }
+            c.drawRect(RectF(trainRect.left + 2f * scale, trainRect.top + 2f * scale, trainRect.right - 2f * scale, trainRect.top + 6.5f * scale), winPaint)
+            c.drawCircle(trainRect.left + 3.5f * scale, trainRect.bottom - 2.5f * scale, 1.2f * scale, winPaint)
+            c.drawCircle(trainRect.right - 3.5f * scale, trainRect.bottom - 2.5f * scale, 1.2f * scale, winPaint)
+
+            val textX = left + padX + iconW + padX * 0.8f
+            val textY = top + h / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+            c.drawText(stationName, textX, textY, textPaint)
+
+            return bmp
+        }
+
+        if (st.lineas.isNotEmpty()) {
+            val displayLines = st.lineas.take(3)
+            val extraCount = st.lineas.size - displayLines.size
+
+            val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 12f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            val ramalPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFF102033.toInt()
+                textSize = 11.5f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            val hyphenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFF64748B.toInt()
+                textSize = 13f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            val extraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFF475569.toInt()
+                textSize = 11f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+
+            data class ItemDraw(
+                val line: String,
+                val ramal: String?,
+                val colorInt: Int,
+                val isLight: Boolean,
+                val lineW: Float,
+                val ramalW: Float,
+                val totalW: Float
+            )
+
+            val items = displayLines.map { raw ->
+                val p = parseLine(raw)
+                val cHex = app.vela.core.data.transporteya.TransporteYaClient.getLineColor(p.line)
+                val cInt = runCatching { Color.parseColor(cHex) }.getOrDefault(0xFF0079EF.toInt())
+                val isLight = isLightColor(cInt)
+                val lineTextW = linePaint.measureText(p.line)
+                val lW = maxOf(lineTextW + 10f * scale, 20f * scale)
+                val rW = if (!p.ramal.isNullOrBlank()) maxOf(ramalPaint.measureText(p.ramal) + 8f * scale, 15f * scale) else 0f
+                ItemDraw(p.line, p.ramal, cInt, isLight, lW, rW, lW + rW)
+            }
+
+            val hypW = hyphenPaint.measureText("-") + 8f * scale
+            val extraText = "+$extraCount"
+            val extraW = if (extraCount > 0) extraPaint.measureText(extraText) + 10f * scale else 0f
+
+            var contentW = items.sumOf { it.totalW.toDouble() }.toFloat()
+            if (items.size > 1) {
+                contentW += (items.size - 1) * hypW
+            }
+            if (extraCount > 0) {
+                contentW += 4f * scale + extraW
+            }
+
+            val padX = 6f * scale
+            val padY = 4f * scale
+            val badgeH = 20f * scale
+            val cardW = contentW + padX * 2f
+            val cardH = badgeH + padY * 2f
+            val stemH = 5.5f * scale
+            val stemHalfW = 4.5f * scale
+
+            val totalW = (cardW + 8f * scale).toInt()
+            val totalH = (cardH + stemH + 5f * scale).toInt()
+            val bmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+
+            val cx = totalW / 2f
+            val left = (totalW - cardW) / 2f
+            val right = left + cardW
+            val top = 2f * scale
+            val bottom = top + cardH
+            val tipY = bottom + stemH
+
+            val cardR = 6.5f * scale
+            val pinPath = Path().apply {
+                moveTo(left + cardR, top)
+                lineTo(right - cardR, top)
+                quadTo(right, top, right, top + cardR)
+                lineTo(right, bottom - cardR)
+                quadTo(right, bottom, right - cardR, bottom)
+                lineTo(cx + stemHalfW, bottom)
+                lineTo(cx, tipY)
+                lineTo(cx - stemHalfW, bottom)
+                lineTo(left + cardR, bottom)
+                quadTo(left, bottom, left, bottom - cardR)
+                lineTo(left, top + cardR)
+                quadTo(left, top, left + cardR, top)
+                close()
+            }
+
+            // Sombra del pin
+            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0x2A000000
+                style = Paint.Style.FILL
+            }
+            c.save()
+            c.translate(0f, 1.5f * scale)
+            c.drawPath(pinPath, shadowPaint)
+            c.restore()
+
+            // Fondo del pin
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.FILL
+            }
+            c.drawPath(pinPath, bgPaint)
+
+            // Borde exterior
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFFCBD5E1.toInt()
+                style = Paint.Style.STROKE
+                strokeWidth = 1.2f * scale
+            }
+            c.drawPath(pinPath, borderPaint)
+
+            // Dibujar las pastillas de líneas adentro
+            var curX = left + padX
+            val badgeY = top + padY
+            val badgeR = 4f * scale
+
+            val whitePillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.FILL
+            }
+            val ramalStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFFB0B8C4.toInt()
+                style = Paint.Style.STROKE
+                strokeWidth = 1f * scale
+            }
+
+            for (i in items.indices) {
+                val item = items[i]
+                val itemPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = item.colorInt
+                    style = Paint.Style.FILL
+                }
+
+                if (item.ramalW > 0f) {
+                    val fullRect = RectF(curX, badgeY, curX + item.totalW, badgeY + badgeH)
+                    c.drawRoundRect(fullRect, badgeR, badgeR, whitePillPaint)
+                    c.drawRoundRect(fullRect, badgeR, badgeR, ramalStrokePaint)
+
+                    val leftPill = Path().apply {
+                        addRoundRect(
+                            RectF(curX, badgeY, curX + item.lineW, badgeY + badgeH),
+                            floatArrayOf(badgeR, badgeR, 0f, 0f, 0f, 0f, badgeR, badgeR),
+                            Path.Direction.CW
+                        )
+                    }
+                    c.drawPath(leftPill, itemPaint)
+
+                    val ramalX = curX + item.lineW + item.ramalW / 2f
+                    val ramalY = badgeY + badgeH / 2f - (ramalPaint.descent() + ramalPaint.ascent()) / 2f
+                    c.drawText(item.ramal ?: "", ramalX, ramalY, ramalPaint)
+                } else {
+                    val fullRect = RectF(curX, badgeY, curX + item.totalW, badgeY + badgeH)
+                    c.drawRoundRect(fullRect, badgeR, badgeR, itemPaint)
+                    val subtleBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = if (item.isLight) 0x33000000 else 0x4DFFFFFF
+                        style = Paint.Style.STROKE
+                        strokeWidth = 1f * scale
+                    }
+                    c.drawRoundRect(fullRect, badgeR, badgeR, subtleBorder)
+                }
+
+                linePaint.color = if (item.isLight) 0xFF102033.toInt() else Color.WHITE
+                val lineX = curX + item.lineW / 2f
+                val lineY = badgeY + badgeH / 2f - (linePaint.descent() + linePaint.ascent()) / 2f
+                c.drawText(item.line, lineX, lineY, linePaint)
+
+                curX += item.totalW
+
+                if (i < items.size - 1) {
+                    val hypX = curX + hypW / 2f
+                    val hypY = badgeY + badgeH / 2f - (hyphenPaint.descent() + hyphenPaint.ascent()) / 2f
+                    c.drawText("-", hypX, hypY, hyphenPaint)
+                    curX += hypW
+                }
+            }
+
+            if (extraCount > 0) {
+                curX += 4f * scale
+                val extraRect = RectF(curX, badgeY, curX + extraW, badgeY + badgeH)
+                val extraBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = 0xFFF1F5F9.toInt()
+                    style = Paint.Style.FILL
+                }
+                val extraBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = 0xFFCBD5E1.toInt()
+                    style = Paint.Style.STROKE
+                    strokeWidth = 1f * scale
+                }
+                c.drawRoundRect(extraRect, badgeR, badgeR, extraBg)
+                c.drawRoundRect(extraRect, badgeR, badgeR, extraBorder)
+
+                val exX = curX + extraW / 2f
+                val exY = badgeY + badgeH / 2f - (extraPaint.descent() + extraPaint.ascent()) / 2f
+                c.drawText(extraText, exX, exY, extraPaint)
+            }
+
+            return bmp
+        }
+
+        return transitStopBitmap()
+    }
+}
+
+/** Canonical GTFS stop badge: a prominent transit-blue circle with white bus glyph */
 private fun transitStopBitmap(): Bitmap {
-    val s = 40
-    val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
+    val w = 56
+    val h = 64
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val c = Canvas(bmp)
-    val white = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt() }
-    val blue = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1A73E8.toInt() } // transit blue
-    val cx = s / 2f
-    c.drawCircle(cx, cx, cx - 1.5f, white) // rim
-    c.drawCircle(cx, cx, cx - 3.5f, blue)
-    // Bus glyph in white: body, windshield band, wheels.
-    val body = android.graphics.RectF(12f, 11f, 28f, 26f)
-    c.drawRoundRect(body, 3.5f, 3.5f, white)
-    val band = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = blue.color }
-    c.drawRect(14f, 15f, 26f, 20.5f, band) // window band
-    c.drawCircle(15.5f, 27.5f, 2.2f, white) // wheels
-    c.drawCircle(24.5f, 27.5f, 2.2f, white)
+    val cx = w / 2f
+    val cy = 24f
+    val r = 21f
+    val tipY = h - 3f
+
+    val pinPath = Path().apply {
+        addCircle(cx, cy, r + 2.5f, Path.Direction.CW)
+        moveTo(cx - 5.5f, cy + r - 2f)
+        lineTo(cx, tipY)
+        lineTo(cx + 5.5f, cy + r - 2f)
+        close()
+    }
+
+    val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x33000000
+        style = Paint.Style.FILL
+    }
+    c.save()
+    c.translate(0f, 1.5f)
+    c.drawPath(pinPath, shadow)
+    c.restore()
+
+    val white = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFFFFF.toInt()
+        style = Paint.Style.FILL
+    }
+    c.drawPath(pinPath, white)
+
+    val blue = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF007AFF.toInt()
+        style = Paint.Style.FILL
+    }
+    c.drawCircle(cx, cy, 18.5f, blue)
+
+    val busPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt() }
+    val busBody = RectF(cx - 10f, cy - 10f, cx + 10f, cy + 8f)
+    c.drawRoundRect(busBody, 3f, 3f, busPaint)
+
+    val windowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF007AFF.toInt() }
+    c.drawRoundRect(RectF(cx - 8f, cy - 7.5f, cx + 8f, cy - 2f), 1.5f, 1.5f, windowPaint)
+
+    c.drawCircle(cx - 6f, cy + 4.5f, 1.2f, windowPaint)
+    c.drawCircle(cx + 6f, cy + 4.5f, 1.2f, windowPaint)
+
+    c.drawCircle(cx - 5.5f, cy + 9.5f, 2.2f, white)
+    c.drawCircle(cx + 5.5f, cy + 9.5f, 2.2f, white)
+
     return bmp
 }
 

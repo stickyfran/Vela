@@ -3,6 +3,8 @@
     <string name="app_name_generic" translatable="false">Maps</string>
 
     <!-- shared search-category chip labels (map + along-route); the search QUERY stays English in code -->
+    <string name="cat_colectivos">Buses</string>
+    <string name="cat_transit">Transit</string>
     <string name="cat_restaurants">Restaurants</string>
     <string name="cat_coffee">Coffee</string>
     <string name="cat_gas">Gas</string>

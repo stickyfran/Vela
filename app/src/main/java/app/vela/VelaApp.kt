@@ -152,6 +152,10 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         app.vela.core.data.RouterTestHooks.openRouterDown = app.vela.ui.AppTune.localOn("openRouterDown")
         app.vela.offline.StorageLocation.init(this)
         app.vela.offline.RoadNameTileSource.install(this) // street names for LineNamer (issue #478)
+        app.vela.core.data.transporteya.TransporteYaClient.cacheDir = cacheDir
+        CoroutineScope(Dispatchers.IO).launch {
+            app.vela.core.data.transporteya.TransporteYaClient.preloadStopsAsync(okhttp3.OkHttpClient())
+        }
         Units.init(this)
         // The desktop window size Google's requests describe: picked once per install, then kept
         // (a size that changed per launch would be its own oddity). See BrowserViewport.

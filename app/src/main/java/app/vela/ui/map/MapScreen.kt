@@ -1481,7 +1481,10 @@ fun MapScreen(
                             if (!searchOpen) {
                                 Spacer(Modifier.width(10.dp))
                                 CategoryChips(
+                                    isTransitActive = state.isTransitActive,
+                                    isColectivosActive = state.trackedBusLine != null,
                                     onPick = vm::quickSearch,
+                                    onToggleTransit = vm::toggleTransitMode,
                                     modifier = Modifier.weight(1f),
                                 )
                             }
@@ -1524,7 +1527,10 @@ fun MapScreen(
                         // chips, and only on the bare map (in landscape they already rendered
                         // beside the bar above).
                         !landscapeOneLine && state.selected == null && state.results.isEmpty() -> CategoryChips(
+                            isTransitActive = state.isTransitActive,
+                            isColectivosActive = state.trackedBusLine != null,
                             onPick = vm::quickSearch,
+                            onToggleTransit = vm::toggleTransitMode,
                             modifier = Modifier.padding(top = 8.dp),
                         )
                     }
@@ -1532,6 +1538,19 @@ fun MapScreen(
                     // Offline shows in the bar; this globe stands in only while text in the bar has
                     // put the bar's marker away (issue #1140).
                     OfflineQueryChip(state, vm, searchOpen)
+
+                    if ((state.trackedBusLine != null || state.liveBuses.isNotEmpty()) && !searchOpen && !state.navigating) {
+                        LiveTransitPill(
+                            trackedLine = state.trackedBusLine,
+                            busCount = state.liveBuses.size,
+                            lastUpdatedEpochMs = state.liveTransitLastUpdatedEpochMs,
+                            isRefreshing = state.isRefreshingTransit,
+                            darkTheme = darkTheme,
+                            onRefresh = vm::refreshLiveTransit,
+                            onClose = vm::clearTrackedBusLine,
+                            modifier = Modifier.padding(top = 8.dp, end = 56.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1984,6 +2003,7 @@ fun MapScreen(
                 onStartNav = onStartNav,
                 dirPanTick = dirPanTick,
                 onMinimized = { dirMinimized = it },
+                onTrackLine = vm::trackBusLine,
                 // Portrait: the body may open only as far as the endpoints card leaves over a
                 // minimum strip of map (issue #400, 240x320 phones); the chooser's own header
                 // (handle + mode chips) is allowed for above the body. Floored so the list is
@@ -3912,6 +3932,7 @@ private fun MapSurface(
         // Off while a non-transit route is on screen (chooser or drive): in a big city the colored
         // rail lines buried the route, and their orange and red read as traffic (user 2026-10-02).
         transitLines = if (nonTransitRouteUp) emptyList() else state.transitLines,
+        tyTransitLines = if (nonTransitRouteUp) emptyList() else state.tyTransitLines,
         satelliteOn = app.vela.ui.SatelliteLayer.on.value,
         satDeep = state.satDeep,
         topographyOn = app.vela.ui.Topography.on.value,
@@ -4003,6 +4024,10 @@ private fun MapSurface(
         trafficControls = state.trafficControls,
         flockCameras = state.flockCameras,
         speedCameras = state.speedCameras,
+        liveBuses = state.liveBuses,
+        busRouteSegments = state.busRouteSegments,
+        busRouteColor = state.busRouteColor,
+        busRouteSegmentColors = state.busRouteSegmentColors,
         // Hide the tapped stop's own badge while it is selected - the red selected-place pin
         // drops at the same coordinate and the two bus glyphs stacked read as a glitch
         // (user 2026-07-13). Structural list equality keeps the identity gate quiet.
@@ -4018,6 +4043,7 @@ private fun MapSurface(
             else -> state.bikeStations
         },
         onBikeStationTap = vm::onBikeStationTap,
+        onBusTap = vm::onBusTap,
         navBannerBottomPx = if (state.navigating) navBannerBottomPx else 0,
         navBarTopPx = navBarTopPx,
         // Index into the SHOWN list (the same one ambientMarkersOf uploads), not the raw
@@ -4046,6 +4072,7 @@ private fun BoxScope.ClassicDirectionsHost(
     onStartNav: () -> Unit,
     dirPanTick: Int,
     onMinimized: (Boolean) -> Unit,
+    onTrackLine: (String) -> Unit = {},
     bodyMaxDp: Float?,
     landscapeChrome: Boolean,
     sidePanelWidthDp: androidx.compose.ui.unit.Dp,
@@ -4080,6 +4107,7 @@ private fun BoxScope.ClassicDirectionsHost(
         onWalkDirections = vm::walkDirections,
         onStartTransit = vm::startTransitNav,
         onTransitPreview = vm::onTransitRowExpanded,
+        onTrackLine = onTrackLine,
         onTimeSelected = vm::setDirectionsTime,
         transitPrefer = state.transitPrefer,
         onTransitPrefer = vm::setTransitPrefer,
@@ -4574,7 +4602,13 @@ private fun OfflineQueryChip(state: MapUiState, vm: MapViewModel, searchOpen: Bo
 }
 
 @Composable
-private fun CategoryChips(onPick: (String) -> Unit, modifier: Modifier = Modifier) {
+private fun CategoryChips(
+    isTransitActive: Boolean,
+    isColectivosActive: Boolean = false,
+    onPick: (String) -> Unit,
+    onToggleTransit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     // Driving mode keeps the search bar alone at the top (issue #727). The row's place stays
     // taken, so the landscape bar keeps its half width. Nothing shows, so nothing is reported to
     // TopButtons and the compass sits under the bar.
@@ -4583,7 +4617,10 @@ private fun CategoryChips(onPick: (String) -> Unit, modifier: Modifier = Modifie
     // search (works in any locale), the label is what the user sees, so the chips localize without
     // changing what's searched. The list is in the user's order, less the chips switched off
     // (Settings > Search > Quick search buttons, issue #779).
-    val categories = app.vela.ui.QuickCategories.all().map { Triple(it.label, it.query, it.icon) }
+    val categories = listOf(
+        Triple(R.string.cat_transit, "Transporte", Sym.DirectionsTransit),
+        Triple(R.string.cat_colectivos, "Colectivos", Sym.DirectionsBus),
+    ) + app.vela.ui.QuickCategories.all().map { Triple(it.label, it.query, it.icon) }
     // Settings > Map "Category shortcuts" (issue #654): the row, one chip with a menu, or nothing.
     when (app.vela.ui.CategoryChipsPref.mode.value) {
         app.vela.ui.CategoryChipsPref.Mode.HIDDEN -> return
@@ -4599,7 +4636,10 @@ private fun CategoryChips(onPick: (String) -> Unit, modifier: Modifier = Modifie
                 )
                 app.vela.ui.VelaMenu(expanded = open, onDismissRequest = { open = false }) {
                     categories.forEach { (labelRes, query, icon) ->
-                        item(stringResource(labelRes), icon) { open = false; onPick(query) }
+                        item(stringResource(labelRes), icon) {
+                            open = false
+                            if (query == "Transporte") onToggleTransit() else onPick(query)
+                        }
                     }
                 }
             }
@@ -4642,27 +4682,113 @@ private fun CategoryChips(onPick: (String) -> Unit, modifier: Modifier = Modifie
         // the settings gear (issue #290): on the far left it competed with the quick-category
         // chips, which are a different kind of control, and the reach was awkward.
         categories.forEachIndexed { i, (labelRes, query, icon) ->
-            ElevatedAssistChip(
-                onClick = { onPick(query) },
+            val isTransit = query == "Transporte"
+            val isColectivos = query == "Colectivos"
+            val isSelected = (isTransit && isTransitActive) || (isColectivos && isColectivosActive)
+            ElevatedFilterChip(
+                selected = isSelected,
+                onClick = {
+                    if (isTransit) onToggleTransit() else onPick(query)
+                },
                 modifier = Modifier.dpadHighlight(RoundedCornerShape(8.dp)).then(
                     if (i == 0) Modifier.onFocusChanged { if (it.isFocused) scope.launch { scroll.animateScrollTo(0) } } else Modifier,
                 ),
                 label = { Text(stringResource(labelRes)) },
-                leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                // Full pill, Google-style — the M3 default 8dp corners read dated on a map chip row.
-                shape = androidx.compose.foundation.shape.CircleShape,
-                // MONOCHROME glyphs (user 2026-07-06), SOFT ink (user 2026-07-11): the M3
-                // default tints the icon primary teal; full onSurface made the solid glyph
-                // read DARKER than the label. onSurfaceVariant matches the glyph weight to
-                // the text, like Google's rows.
-                colors = androidx.compose.material3.AssistChipDefaults.elevatedAssistChipColors(
-                    leadingIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                leadingIcon = {
+                    Icon(
+                        icon,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                shape = CircleShape,
+                colors = FilterChipDefaults.elevatedFilterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                    selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary,
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    labelColor = MaterialTheme.colorScheme.onSurface,
+                    iconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 ),
             )
         }
         // Every chip, hidden ones included, behind one More (issue #779).
         Box(Modifier.onFocusChanged { if (it.hasFocus) scope.launch { scroll.animateScrollTo(scroll.maxValue) } }) {
             MoreCategoriesChip(onPick)
+        }
+    }
+}
+
+@Composable
+private fun LiveTransitPill(
+    trackedLine: String?,
+    busCount: Int,
+    lastUpdatedEpochMs: Long,
+    isRefreshing: Boolean,
+    darkTheme: Boolean,
+    onRefresh: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var nowSec by remember { mutableStateOf(System.currentTimeMillis() / 1000) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(1000)
+            nowSec = System.currentTimeMillis() / 1000
+        }
+    }
+    val elapsedSec = if (lastUpdatedEpochMs > 0) ((nowSec - lastUpdatedEpochMs / 1000).coerceAtLeast(0)) else 0
+    val timeText = if (lastUpdatedEpochMs <= 0 || elapsedSec < 3) "Ahora" else "${elapsedSec}s"
+
+    Surface(
+        color = SheetPalette.bg(darkTheme).copy(alpha = 0.95f),
+        shape = CircleShape,
+        shadowElevation = 3.dp,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .background(Color(0xFF00C853), CircleShape),
+            )
+            val title = when {
+                trackedLine == "*" -> "En vivo ($busCount)"
+                trackedLine != null -> "Línea $trackedLine ($busCount)"
+                else -> "Colectivos ($busCount)"
+            }
+            Text(
+                text = "$title · $timeText",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            IconButton(
+                onClick = onRefresh,
+                modifier = Modifier.size(24.dp),
+            ) {
+                Icon(
+                    Sym.Refresh,
+                    contentDescription = "Actualizar",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(24.dp),
+            ) {
+                Icon(
+                    Sym.Close,
+                    contentDescription = "Cerrar",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }
