@@ -2094,6 +2094,9 @@ fun MapScreen(
                 stopDeparturesLoading = state.stopDeparturesLoading &&
                     state.stopDeparturesFor != null && state.stopDeparturesFor == state.selected?.id,
                 stopDeparturesCachedAt = state.stopDeparturesCachedAt?.takeIf { state.stopDeparturesFor == state.selected?.id },
+                stopDirectionFilter = state.stopDirectionFilter,
+                stopHasDirectionInfo = state.stopHasDirectionInfo && state.stopDeparturesFor == state.selected?.id,
+                onCycleStopDirection = vm::cycleStopDirectionFilter,
                 onTapRoute = vm::openRouteDetail,
                 onClose = { sheetMenuAsk = null; vm.clearSelection() },
                 onToggleSave = vm::toggleSave,
