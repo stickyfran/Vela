@@ -2624,14 +2624,43 @@ private fun TransitRow(
             .clip(RoundedCornerShape(12.dp))
             .background(SheetPalette.row(dark)),
     ) {
-                        boardDelay?.let {
-                            Text(
-                                it,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = SheetPalette.TrafficRed,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                        }
+        // Only the summary opens and closes the card, so the Start button and the steps under it
+        // are D-pad stops of their own: a card focused whole hid them (issue #1024).
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .then(if (canExpand) Modifier.dpadHighlight(RoundedCornerShape(12.dp)).clickable { app.vela.ui.TransitExpanded.open[expandedKey] = !expanded; onPreview(t, !expanded) } else Modifier)
+                .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = if (expanded) 6.dp else 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (countdown != null || boardDelay != null) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    countdown?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (live) SheetPalette.TrafficGreen else ink,
+                        )
+                    }
+                    if (live) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(SheetPalette.TrafficGreen))
+                        Text(
+                            stringResource(R.string.place_transit_live),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SheetPalette.TrafficGreen,
+                        )
+                    }
+                    boardDelay?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SheetPalette.TrafficRed,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
                     }
                 }
             }
