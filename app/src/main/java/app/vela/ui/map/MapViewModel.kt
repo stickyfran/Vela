@@ -282,6 +282,7 @@ data class MapUiState(
     val bikeStations: List<app.vela.core.data.transit.Transitous.BikeStation> = emptyList(),
     val isTransitActive: Boolean = false,
     val tyTransitLines: List<app.vela.core.data.transporteya.TransporteYaClient.TransitNetworkLine> = emptyList(),
+    val trainEtaByStopId: Map<String, String> = emptyMap(),
     // Colectivos en tiempo real (Transporte YA)
     val liveBuses: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition> = emptyList(),
     val trackedBusLine: String? = null,
@@ -294,6 +295,9 @@ data class MapUiState(
     val isRefreshingTransit: Boolean = false,
     val stopDirectionFilter: StopDirectionFilter = StopDirectionFilter.THIS_DIRECTION,
     val stopHasDirectionInfo: Boolean = false,
+    val liveEtaByLine: Map<String, String> = emptyMap(),
+    val busRamalOptions: List<app.vela.core.data.transporteya.TransporteYaClient.BusRamalOption> = emptyList(),
+    val selectedBusRamalKey: String? = null,
     val directionsOpen: Boolean = false,
     val directionsReversed: Boolean = false, // route from the place back to you
     val directionsOrigin: Place? = null,     // custom "From" (null = your live location)
@@ -2617,6 +2621,35 @@ class MapViewModel @Inject constructor(
         }
     }
 
+    private fun computeLiveEtaByLine(
+        vehicles: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition>,
+        stopLocation: LatLng?,
+    ): Map<String, String> {
+        if (stopLocation == null || vehicles.isEmpty()) return emptyMap()
+        val out = mutableMapOf<String, String>()
+        val grouped = vehicles.groupBy {
+            app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(it.displayLine)
+        }
+        for ((cleanLine, list) in grouped) {
+            if (cleanLine.isBlank()) continue
+            var bestMin: Int? = null
+            for (v in list) {
+                val distM = stopLocation.distanceTo(LatLng(v.latitude, v.longitude))
+                if (distM > 8000.0) continue
+                val speedKmh = if (v.speed in 8f..45f) v.speed.toDouble() else 18.0
+                val metersPerMin = (speedKmh * 1000.0) / 60.0
+                val eta = (distM / metersPerMin).toInt().coerceAtLeast(1)
+                if (bestMin == null || eta < bestMin) bestMin = eta
+            }
+            if (bestMin != null) {
+                val low = maxOf(1, bestMin - 1)
+                val high = bestMin + 2
+                out[cleanLine] = "$low-$high minutos"
+            }
+        }
+        return out
+    }
+
     private fun pollStopLiveBuses(ownerId: String, rawLines: List<String>) {
         if (_state.value.trackedBusLine != null && _state.value.trackedBusLine != "*") return
         val distinctBaseLines = rawLines
@@ -2633,7 +2666,15 @@ class MapViewModel @Inject constructor(
                     delay(12_000)
                     continue
                 }
-                val vehicles = coroutineScope {
+                val selLoc = _state.value.selected?.location
+                val inUy = selLoc != null && app.vela.core.data.stm.MontevideoStmClient.isInCoverage(selLoc.lat, selLoc.lng)
+                val vehicles = if (inUy) {
+                    val stmAll = withContext(Dispatchers.IO) {
+                        runCatching { app.vela.core.data.stm.MontevideoStmClient.getLiveBuses(http) }.getOrDefault(emptyList())
+                    }
+                    val wanted = rawLines.map { it.trim().uppercase() }.toSet()
+                    stmAll.filter { it.displayLine.trim().uppercase() in wanted }
+                } else coroutineScope {
                     distinctBaseLines.map { lineNum ->
                         async(Dispatchers.IO) {
                             runCatching {
@@ -2660,6 +2701,7 @@ class MapViewModel @Inject constructor(
                     if (st.selected?.id != ownerId || st.trackedBusLine != null) st
                     else st.copy(
                         liveBuses = filteredVehicles,
+                        liveEtaByLine = computeLiveEtaByLine(filteredVehicles, st.selected?.location),
                         liveTransitLastUpdatedEpochMs = System.currentTimeMillis(),
                         isRefreshingTransit = false,
                         searching = false
@@ -2696,6 +2738,9 @@ class MapViewModel @Inject constructor(
             it.copy(
                 trackedBusLine = null,
                 liveBuses = emptyList(),
+                liveEtaByLine = emptyMap(),
+                busRamalOptions = emptyList(),
+                selectedBusRamalKey = null,
                 busRouteSegments = emptyList(),
                 busRouteColor = null,
                 busRouteSegmentColors = emptyList(),
@@ -2709,46 +2754,120 @@ class MapViewModel @Inject constructor(
         linea: String,
         autoCenter: Boolean = true,
         stopLocation: LatLng? = null,
-        targetVehicleId: String? = null
+        targetVehicleId: String? = null,
+        directionFilter: StopDirectionFilter = StopDirectionFilter.THIS_DIRECTION,
+        frameAboveSheet: Boolean = false,
     ) {
         val clean = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(linea)
         busPollingJob?.cancel()
         stopBusesJob?.cancel()
+        stopRoutesJob?.cancel()
+        val cachedEntry = currentStopRichRoutes.firstOrNull { it.first.equals(clean, ignoreCase = true) }
+        val cachedColor = cachedEntry?.third ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(clean)
+        val cachedSentido = currentStopSentidoByLine[clean]
+        val initialSegs = if (cachedEntry != null) {
+            val targetSentido = when {
+                directionFilter == StopDirectionFilter.BOTH -> null
+                cachedSentido == null -> null
+                directionFilter == StopDirectionFilter.OPPOSITE -> 1 - cachedSentido
+                else -> cachedSentido
+            }
+            val matching = if (targetSentido != null) {
+                cachedEntry.second.filter { it.sentido == targetSentido }.ifEmpty { cachedEntry.second }
+            } else cachedEntry.second
+            matching.map { it.points }.filter { it.size >= 2 }
+        } else emptyList()
+        val initialColors = if (initialSegs.isNotEmpty()) List(initialSegs.size) { cachedColor } else emptyList()
         _state.update {
             it.copy(
                 trackedBusLine = clean,
+                stopDirectionFilter = directionFilter,
                 liveBuses = emptyList(),
-                busRouteSegments = emptyList(),
-                busRouteSegmentColors = emptyList(),
+                busRouteSegments = initialSegs,
+                busRouteColor = if (initialSegs.isNotEmpty()) cachedColor else it.busRouteColor,
+                busRouteSegmentColors = initialColors,
                 expectedBusTrace = emptyList(),
-                expectedBusId = null
+                expectedBusId = null,
+                center = if (frameAboveSheet && stopLocation != null) {
+                    LatLng(stopLocation.lat - 0.0022, stopLocation.lng)
+                } else it.center,
+                centerZoom = if (frameAboveSheet && stopLocation != null) 14.8 else it.centerZoom,
             )
         }
+        val refLoc = stopLocation ?: _state.value.center
+        val inUyTrack = refLoc != null && app.vela.core.data.stm.MontevideoStmClient.isInCoverage(refLoc.lat, refLoc.lng)
         busPollingJob = viewModelScope.launch {
             // 1. Obtener recorrido oficial trazado en el mapa
             val routePath = withContext(Dispatchers.IO) {
-                app.vela.core.data.transporteya.TransporteYaClient.getRoutePath(http, clean)
+                if (inUyTrack) app.vela.core.data.stm.MontevideoStmClient.getRoutePath(linea)
+                else app.vela.core.data.transporteya.TransporteYaClient.getRoutePath(http, clean)
             }
+            val resolvedSentido = if (stopLocation != null && routePath.richSegments.isNotEmpty()) {
+                cachedSentido ?: app.vela.core.data.transporteya.TransporteYaClient.resolveStopSentidoForLine(
+                    routePath = routePath,
+                    stopLat = stopLocation.lat,
+                    stopLng = stopLocation.lng,
+                    stopBearings = currentStopBearings,
+                    cleanLine = clean
+                )
+            } else cachedSentido
+            val color = routePath.colorHex ?: cachedColor
+            if (routePath.richSegments.isNotEmpty()) {
+                currentStopRichRoutes = listOf(Triple(clean, routePath.richSegments, color))
+                currentStopSentidoByLine = if (resolvedSentido != null) mapOf(clean to resolvedSentido) else emptyMap()
+            }
+            val activeFilter = _state.value.stopDirectionFilter
+            val targetSentido = when {
+                activeFilter == StopDirectionFilter.BOTH -> null
+                resolvedSentido == null -> null
+                activeFilter == StopDirectionFilter.OPPOSITE -> 1 - resolvedSentido
+                else -> resolvedSentido
+            }
+            val displayedSegs = if (routePath.richSegments.isNotEmpty()) {
+                val matching = if (targetSentido != null) {
+                    routePath.richSegments.filter { it.sentido == targetSentido }.ifEmpty { routePath.richSegments }
+                } else routePath.richSegments
+                matching.map { it.points }.filter { it.size >= 2 }
+            } else {
+                routePath.segments
+            }
+            val hasDir = resolvedSentido != null || currentStopBearings.isNotEmpty()
             _state.update { st ->
-                st.copy(
-                    busRouteSegments = routePath.segments,
-                    busRouteColor = routePath.colorHex ?: "#007AFF",
-                    busRouteSegmentColors = emptyList()
+                if (st.trackedBusLine != clean) st
+                else st.copy(
+                    busRouteSegments = displayedSegs,
+                    busRouteColor = color,
+                    busRouteSegmentColors = List(displayedSegs.size) { color },
+                    stopHasDirectionInfo = hasDir,
                 )
             }
             var hasCentered = false
             // 2. Loop de actualización en tiempo real de vehículos
-            while (true) {
+            while (isActive) {
                 val vehicles = withContext(Dispatchers.IO) {
-                    app.vela.core.data.transporteya.TransporteYaClient.getVehiclePositions(http, clean)
+                    if (inUyTrack) app.vela.core.data.stm.MontevideoStmClient.getLiveBuses(http, linea)
+                    else app.vela.core.data.transporteya.TransporteYaClient.getVehiclePositions(http, clean)
+                }
+                if (!isActive || _state.value.trackedBusLine != clean) break
+                currentStopRawBuses = vehicles
+                val curFilter = _state.value.stopDirectionFilter
+                val filteredVehicles = if (curFilter == StopDirectionFilter.BOTH) {
+                    vehicles
+                } else {
+                    app.vela.core.data.transporteya.TransporteYaClient.filterBusesByDirection(
+                        vehicles = vehicles,
+                        sentidoByLine = currentStopSentidoByLine,
+                        stopBearings = currentStopBearings,
+                        wantOpposite = curFilter == StopDirectionFilter.OPPOSITE
+                    )
                 }
 
                 var trace: List<LatLng> = emptyList()
                 var expectedId: String? = null
 
-                if (stopLocation != null && vehicles.isNotEmpty()) {
+                if (stopLocation != null && filteredVehicles.isNotEmpty()) {
                     val target = app.vela.core.data.transporteya.TransporteYaClient.findApproachingVehicle(
-                        vehicles,
+                        filteredVehicles,
                         stopLocation,
                         targetVehicleId
                     )
@@ -2759,25 +2878,44 @@ class MapViewModel @Inject constructor(
                         trace = app.vela.core.data.transporteya.TransporteYaClient.computeTraceToStop(
                             vehLoc,
                             stopLocation,
-                            routePath.segments,
+                            displayedSegs.ifEmpty { routePath.segments },
                             history
                         )
                     }
                 }
 
                 _state.update { st ->
-                    st.copy(
-                        liveBuses = vehicles,
-                        expectedBusTrace = trace,
-                        expectedBusId = expectedId,
-                        liveTransitLastUpdatedEpochMs = System.currentTimeMillis(),
-                        isRefreshingTransit = false,
-                        searching = false
-                    )
+                    if (st.trackedBusLine != clean) st
+                    else {
+                        val updatedRamals = if (stopLocation != null && st.routeDetail != null && routePath.richSegments.isNotEmpty()) {
+                            app.vela.core.data.transporteya.TransporteYaClient.buildRamalOptionsNearStop(
+                                routePath = routePath,
+                                cleanLine = clean,
+                                stopLat = stopLocation.lat,
+                                stopLng = stopLocation.lng,
+                                targetSentido = when {
+                                    curFilter == StopDirectionFilter.BOTH -> null
+                                    resolvedSentido == null -> null
+                                    curFilter == StopDirectionFilter.OPPOSITE -> 1 - resolvedSentido
+                                    else -> resolvedSentido
+                                },
+                                vehicles = filteredVehicles,
+                            )
+                        } else st.busRamalOptions
+                        st.copy(
+                            liveBuses = filteredVehicles,
+                            expectedBusTrace = trace,
+                            expectedBusId = expectedId,
+                            busRamalOptions = updatedRamals,
+                            liveTransitLastUpdatedEpochMs = System.currentTimeMillis(),
+                            isRefreshingTransit = false,
+                            searching = false
+                        )
+                    }
                 }
                 if (!hasCentered && autoCenter) {
-                    val firstVeh = vehicles.firstOrNull()?.let { LatLng(it.latitude, it.longitude) }
-                    val firstPt = firstVeh ?: routePath.segments.firstOrNull()?.firstOrNull()
+                    val firstVeh = filteredVehicles.firstOrNull()?.let { LatLng(it.latitude, it.longitude) }
+                    val firstPt = firstVeh ?: displayedSegs.firstOrNull()?.firstOrNull()
                     if (firstPt != null) {
                         _state.update { it.copy(center = firstPt, centerZoom = 14.5) }
                         hasCentered = true
@@ -3735,6 +3873,7 @@ class MapViewModel @Inject constructor(
                 // its own, as Google's does ("eiffel tower" from the whole world goes to Paris,
                 // issue #652) instead of framing pins on three continents.
                 var landmarkTop: Place? = null
+                val refused = false
                 val res = if (!app.vela.ui.GoogleFree.on.value) dataSource.search(searchQuery, near, spanM, rankFrom = rankBias(near))
                 else {
                     val t0 = System.currentTimeMillis()
@@ -3773,14 +3912,6 @@ class MapViewModel @Inject constructor(
                 val plain = if (refused) openNowBase?.takeIf { it != q } else null
                 if (plain != null || (refused && soonFor != null)) { openNowBase = null; _state.update { it.copy(openNowAuto = null) } }
                 if (refused) android.util.Log.i("VelaSearch", "google refused: the open search answers")
-                val asked = google ?: openSearch(plain ?: q, near, viewSpanM, isAddress) { landmarkTop = it }
-                // Google's open now answer reaches a few kilometers from the window's middle. When
-                // too few of its places pass the filter, the same words are asked around the view.
-                val res = if (openKind && google != null && openSpreadWanted(asked.places)) {
-                    val around = spreadOpenNow(q, near, vp, maxOf(spanM ?: 0.0, searchedOver ?: 0.0))
-                    if (around.isEmpty()) asked
-                    else asked.copy(places = app.vela.core.search.OpenSoon.join(asked.places, around, view = null, rank = true), nameOrder = false, focus = null, focusedSingle = false)
-                } else asked
                 // A typed house address whose results carry no such house number: the search
                 // endpoint ranks by prominence over the window and answered "459 Ralston" typed
                 // from another state with businesses named Ralston. Google's autocomplete
@@ -3892,7 +4023,7 @@ class MapViewModel @Inject constructor(
                             // Rows that ARE the typed address come nearest-first, ahead of everything else.
                             results = shownFromYou(it, placesToUse), selected = if (it.pickingOrigin || it.pickingDest || it.pickingStop) it.selected else null, status = null, searching = false, offline = false,
                             // Three full pages back = the window holds more; offer the next three.
-                            resultsMoreQuery = if (!refused && (asked.places.size >= 40 || res.focus != null)) q else null, resultsLoadingMore = false,
+                            resultsMoreQuery = if (!refused && (res.places.size >= 40 || res.focus != null)) q else null, resultsLoadingMore = false,
                             resultsBranches = res.focus != null, resultsBranchesLoaded = false,
                         )
                     }
@@ -3907,7 +4038,7 @@ class MapViewModel @Inject constructor(
                         // A city, a state or a country is framed whole, as Google flies to it (OpenFarName.frame).
                         val cfg = appContext.resources.configuration
                         val frame = app.vela.core.search.OpenFarName.let { f -> f.frame(top, f.on(), cfg.screenWidthDp.toDouble(), cfg.screenHeightDp.toDouble()) }
-                        if (!s.pickingOrigin && !s.pickingDest && !s.pickingStop) selectPlace(top, frame = frame)
+                        if (!s.pickingOrigin && !s.pickingDest && !s.pickingStop) selectPlace(top)
                     }
                 } else {
                     // The Open now default found nothing open (#1027): the plain search instead, with
@@ -4640,7 +4771,7 @@ class MapViewModel @Inject constructor(
                 // dot's own is from the point the dots were fetched around. A result along the route
                 // keeps its distance along the route (RouteCorridor), the number its card showed.
                 // A business that hides its address leaves the map where it is: its point is a stand-in.
-                selected = withListNote(app.vela.core.search.ShownDistance.of(p, if (it.navigating || it.alongRouteDest != null) null else app.vela.core.search.ShownDistance.from(it.myLocation, it.myLocationStale))), center = frame?.center ?: if (app.vela.core.search.UnlocatedPlaces.has(p)) it.center else p.location, centerZoom = frame?.zoom ?: p.areaZoom(), reviews = emptyList(), suggestions = emptyList(), querySuggestions = emptyList(), localSuggestions = emptyList(),
+                selected = withListNote(app.vela.core.search.ShownDistance.of(p, if (it.navigating || it.alongRouteDest != null) null else app.vela.core.search.ShownDistance.from(it.myLocation, it.myLocationStale))), center = if (app.vela.core.search.UnlocatedPlaces.has(p)) it.center else p.location, centerZoom = p.areaZoom(), reviews = emptyList(), suggestions = emptyList(), querySuggestions = emptyList(), localSuggestions = emptyList(),
                 placesHere = placesAt(p, it.results), loadingDetails = false, photosLoading = false,
                 // Picking a NEW place while a route chooser is open closes it: the chooser
                 // belonged to the previous destination and kept covering the fresh place
@@ -4871,7 +5002,7 @@ class MapViewModel @Inject constructor(
                         else app.vela.core.data.transit.Transitous.board(http, lat, lng, app.vela.ui.DemoClock.epochSec())
                     }.getOrNull()
                 }
-                android.util.Log.i("VelaDepartures", "refresh lines=${fresh?.lines?.size ?: -1} ids=${app.vela.core.data.transit.Transitous.boardIds(stop).size}")
+                android.util.Log.i("VelaDepartures", "refresh lines=${fresh?.lines?.size ?: -1} ids=${knownStop?.let { app.vela.core.data.transit.Transitous.boardIds(it).size } ?: 0}")
                 if (fresh != null && fresh.lines.isNotEmpty()) {
                     val merged = if (fallbackLines.isNotEmpty()) {
                         val freshCleanSet = fresh.lines.mapNotNull { l ->
@@ -5057,17 +5188,80 @@ class MapViewModel @Inject constructor(
             ?: line.headsign?.split(" ")?.firstOrNull { it.any { c -> c.isDigit() } }
             ?: ""
         val title = listOfNotNull(rawLine.ifBlank { null }, line.headsign?.takeIf { it.isNotBlank() }).joinToString(" · ")
-        _state.update { it.copy(routeDetailLoading = true, routeDetailTitle = title, routeDetail = null) }
+        _state.update {
+            it.copy(
+                routeDetailLoading = true,
+                routeDetailTitle = title,
+                routeDetail = null,
+                busRamalOptions = emptyList(),
+                selectedBusRamalKey = null,
+            )
+        }
+        stopRoutesJob?.cancel()
         if (rawLine.isNotBlank()) {
             val firstUpcoming = line.upcoming.firstOrNull()
             trackBusLine(
                 linea = rawLine,
                 autoCenter = false,
                 stopLocation = origin,
-                targetVehicleId = firstUpcoming?.tripId
+                targetVehicleId = firstUpcoming?.tripId,
+                directionFilter = StopDirectionFilter.THIS_DIRECTION,
+                frameAboveSheet = true,
             )
         }
         routeDetailJob?.cancel()
+        val clean = if (rawLine.isNotBlank()) app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(rawLine) else ""
+        val isArBus = line.mode == app.vela.core.model.TransitMode.BUS &&
+            app.vela.core.data.transporteya.TransporteYaClient.isInCoverage(origin.lat, origin.lng) &&
+            clean.isNotBlank() && clean.any { it.isDigit() }
+        if (isArBus) {
+            val inUy = app.vela.core.data.stm.MontevideoStmClient.isInCoverage(origin.lat, origin.lng)
+            val color = line.colorHex ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(clean)
+            val finalStep = TransitStep(
+                mode = line.mode,
+                line = TransitLine(name = if (inUy) rawLine else clean, colorHex = color),
+                headsign = line.headsign ?: "Ramales Línea ${if (inUy) rawLine else clean}",
+                boardStop = TransitStopTime(name = _state.value.selected?.name ?: "Parada", location = origin)
+            )
+            routeDetailJob = viewModelScope.launch {
+                val routePath = withContext(Dispatchers.IO) {
+                    if (inUy) app.vela.core.data.stm.MontevideoStmClient.getRoutePath(rawLine)
+                    else app.vela.core.data.transporteya.TransporteYaClient.getRoutePath(http, clean)
+                }
+                val resolvedSentido = if (routePath.richSegments.isNotEmpty()) {
+                    currentStopSentidoByLine[clean]
+                        ?: app.vela.core.data.transporteya.TransporteYaClient.resolveStopSentidoForLine(
+                            routePath = routePath,
+                            stopLat = origin.lat,
+                            stopLng = origin.lng,
+                            stopBearings = currentStopBearings,
+                            cleanLine = clean
+                        )
+                } else null
+                val ramalOptions = app.vela.core.data.transporteya.TransporteYaClient.buildRamalOptionsNearStop(
+                    routePath = routePath,
+                    cleanLine = clean,
+                    stopLat = origin.lat,
+                    stopLng = origin.lng,
+                    targetSentido = resolvedSentido,
+                    vehicles = currentStopRawBuses,
+                )
+                val segs = ramalOptions.flatMap { it.segments }.map { it.points }.filter { it.size >= 2 }
+                _state.update { st ->
+                    if (st.trackedBusLine != clean) st
+                    else st.copy(
+                        routeDetail = finalStep,
+                        routeDetailLoading = false,
+                        busRamalOptions = ramalOptions,
+                        selectedBusRamalKey = null,
+                        busRouteSegments = if (segs.isNotEmpty()) segs else st.busRouteSegments,
+                        busRouteColor = color,
+                        busRouteSegmentColors = if (segs.isNotEmpty()) List(segs.size) { color } else st.busRouteSegmentColors,
+                    )
+                }
+            }
+            return
+        }
         routeDetailJob = viewModelScope.launch {
             // PRIMARY: the GTFS trip itself. Transitous boards stamp each departure with its tripId,
             // and /trip returns that run's REAL stop sequence with per-stop realtime and CANCELED
@@ -5138,7 +5332,15 @@ class MapViewModel @Inject constructor(
         // fetch complete and set routeDetail = step, springing the full-screen sheet back open over
         // whatever the user moved on to (or flashing "unavailable" after they already left).
         routeDetailJob?.cancel()
-        _state.update { it.copy(routeDetail = null, routeDetailLoading = false, routeDetailTitle = null) }
+        _state.update {
+            it.copy(
+                routeDetail = null,
+                routeDetailLoading = false,
+                routeDetailTitle = null,
+                busRamalOptions = emptyList(),
+                selectedBusRamalKey = null,
+            )
+        }
     }
 
     /** Tap a stop in the route timeline -> open THAT stop (its own departure board), so you can keep
@@ -6861,7 +7063,7 @@ class MapViewModel @Inject constructor(
                     } else it
                 }
                 if (found != null && board != null && board.lines.isNotEmpty()) {
-                    startBoardRefresh(placeholder.id, found.first)
+                    startBoardRefresh(placeholder.id, found.first.lat, found.first.lon, found.first)
                 }
             }
           } finally {
@@ -7166,6 +7368,9 @@ class MapViewModel @Inject constructor(
     fun toggleTransitMode() {
         val next = !_state.value.isTransitActive
         app.vela.ui.TransitLayer.set(appContext, next)
+        if (!next) {
+            trainEtasJob?.cancel()
+        }
         viewModelScope.launch {
             val lines = if (next) {
                 withContext(Dispatchers.IO) {
@@ -7176,6 +7381,7 @@ class MapViewModel @Inject constructor(
                 it.copy(
                     isTransitActive = next,
                     tyTransitLines = lines,
+                    trainEtaByStopId = if (next) it.trainEtaByStopId else emptyMap(),
                     status = null,
                     searching = false,
                     suggestions = emptyList(),
@@ -12566,8 +12772,8 @@ class MapViewModel @Inject constructor(
         if (_state.value.navigating) return
         val isTransitActive = _state.value.isTransitActive
         val isColectivosActive = _state.value.trackedBusLine != null
-        val showBus = (app.vela.ui.MapPoiPrefs.showTransit.value || isColectivosActive) && (if (isColectivosActive) zoom >= 14.5 else zoom >= 15.0)
-        val showSubteTren = isTransitActive && zoom >= 11.5
+        val showBus = (app.vela.ui.MapPoiPrefs.showTransit.value || isTransitActive || isColectivosActive) && (if (isColectivosActive) zoom >= 13.5 else zoom >= 13.8)
+        val showSubteTren = isTransitActive && zoom >= 11.2
         if (!showBus && !showSubteTren) {
             transitStopsBox = null
             transitStopsFetch.cancel()
@@ -12581,7 +12787,7 @@ class MapViewModel @Inject constructor(
         }
         // A request that is out lands before the next view is asked (ViewFetch): while the map
         // follows a moving fix the view comes once a second, sooner than a slow link answers.
-        transitStopsFetch.ask(350, send = send@{
+        transitStopsFetch.ask(180, send = send@{
             val padLat = (north - south) * 0.5; val padLng = (east - west) * 0.5
             val s0 = south - padLat; val n0 = north + padLat; val w0 = west - padLng; val e0 = east + padLng
             val t0 = android.os.SystemClock.elapsedRealtime()
@@ -12621,14 +12827,57 @@ class MapViewModel @Inject constructor(
                         lineas = group.flatMap { it.lineas }.distinct(),
                     )
                 }
-                app.vela.core.data.transit.Transitous.mergeDirectionalPairs(deduped)
+                val (railStops, rawBusStops) = deduped.partition { it.isTren || it.isSubte }
+                val busStops = if (zoom < 15.0 && rawBusStops.size > 180) {
+                    val centerPt = LatLng(cLat, cLng)
+                    rawBusStops.sortedBy { centerPt.distanceTo(LatLng(it.lat, it.lon)) }.take(180)
+                } else rawBusStops
+                railStops + app.vela.core.data.transit.Transitous.stopIcons(busStops)
             }
             _state.update { it.copy(transitStops = merged) }
+            if (showSubteTren && zoom >= 12.2) {
+                refreshVisibleTrainEtas(merged, cLat, cLng, zoom)
+            }
             true
         }, landed = {
             // The map moved on while the request was out: ask for where it is now.
             viewport?.let { v -> refreshTransitStops(v[0], v[1], v[2], v[3], v[4]) }
         })
+    }
+
+    private var trainEtasJob: kotlinx.coroutines.Job? = null
+
+    private fun refreshVisibleTrainEtas(
+        stops: List<app.vela.core.data.transit.Transitous.MapStop>,
+        centerLat: Double,
+        centerLng: Double,
+        zoom: Double
+    ) {
+        if (!_state.value.isTransitActive || zoom < 12.2) return
+        val centerPt = LatLng(centerLat, centerLng)
+        val nearestTrains = stops
+            .filter { it.isTren && it.stopId !in _state.value.trainEtaByStopId }
+            .sortedBy { centerPt.distanceTo(LatLng(it.lat, it.lon)) }
+            .take(3)
+        if (nearestTrains.isEmpty()) return
+        trainEtasJob?.cancel()
+        trainEtasJob = viewModelScope.launch {
+            val updates = coroutineScope {
+                nearestTrains.map { st ->
+                    async(Dispatchers.IO) {
+                        val summary = runCatching {
+                            app.vela.core.data.transporteya.TransporteYaClient.getTrainStationLiveSummary(http, st)
+                        }.getOrNull()
+                        if (!summary.isNullOrBlank()) st.stopId to summary else null
+                    }
+                }.awaitAll().filterNotNull().toMap()
+            }
+            if (updates.isNotEmpty() && _state.value.isTransitActive) {
+                _state.update { st ->
+                    st.copy(trainEtaByStopId = st.trainEtaByStopId + updates)
+                }
+            }
+        }
     }
 
     private var stopRoutesJob: kotlinx.coroutines.Job? = null
@@ -12637,6 +12886,29 @@ class MapViewModel @Inject constructor(
     private var currentStopSentidoByLine: Map<String, Int> = emptyMap()
     private var currentStopBearings: Map<String, Float> = emptyMap()
     private var currentStopRawBuses: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition> = emptyList()
+
+    fun selectBusRamal(ramalKey: String?) {
+        val current = _state.value
+        val nextKey = if (ramalKey == null || current.selectedBusRamalKey == ramalKey) null else ramalKey
+        val tracked = current.trackedBusLine?.takeIf { it != "*" }
+        val color = current.busRouteColor
+            ?: tracked?.let { app.vela.core.data.transporteya.TransporteYaClient.getLineColor(it) }
+            ?: "#007AFF"
+        val segs = if (nextKey != null) {
+            current.busRamalOptions.firstOrNull { it.key == nextKey }
+                ?.segments?.map { it.points }?.filter { it.size >= 2 }.orEmpty()
+        } else {
+            current.busRamalOptions.flatMap { it.segments }.map { it.points }.filter { it.size >= 2 }
+        }
+        _state.update { st ->
+            st.copy(
+                selectedBusRamalKey = nextKey,
+                busRouteSegments = if (segs.isNotEmpty()) segs else st.busRouteSegments,
+                busRouteColor = color,
+                busRouteSegmentColors = if (segs.isNotEmpty()) List(segs.size) { color } else st.busRouteSegmentColors,
+            )
+        }
+    }
 
     fun cycleStopDirectionFilter() {
         val selId = _state.value.selected?.id ?: return
@@ -12649,9 +12921,14 @@ class MapViewModel @Inject constructor(
     }
 
     private fun applyStopDirectionFilter(ownerId: String, filter: StopDirectionFilter) {
+        val tracked = _state.value.trackedBusLine?.takeIf { it != "*" }
+        val selRamalKey = _state.value.selectedBusRamalKey
+        val routesToUse = if (tracked != null) {
+            currentStopRichRoutes.filter { it.first.equals(tracked, ignoreCase = true) }.ifEmpty { currentStopRichRoutes }
+        } else currentStopRichRoutes
         val allSegs = mutableListOf<List<app.vela.core.model.LatLng>>()
         val allColors = mutableListOf<String>()
-        for ((lineNum, richSegs, color) in currentStopRichRoutes) {
+        for ((lineNum, richSegs, color) in routesToUse) {
             val baseSentido = currentStopSentidoByLine[lineNum]
             val targetSentido = when {
                 filter == StopDirectionFilter.BOTH -> null
@@ -12659,11 +12936,19 @@ class MapViewModel @Inject constructor(
                 filter == StopDirectionFilter.OPPOSITE -> 1 - baseSentido
                 else -> baseSentido
             }
-            val matching = if (targetSentido != null) {
+            val dirFiltered = if (targetSentido != null) {
                 richSegs.filter { it.sentido == targetSentido }.ifEmpty { richSegs }
             } else {
                 richSegs
             }
+            val matching = if (selRamalKey != null && lineNum.equals(tracked, ignoreCase = true)) {
+                dirFiltered.filter { seg ->
+                    val badge = seg.routeShortName?.takeIf { it.isNotBlank() }
+                        ?: seg.ramal?.takeIf { it.isNotBlank() && it.length <= 5 }?.let { "$lineNum$it" }
+                        ?: lineNum
+                    badge == selRamalKey
+                }.ifEmpty { dirFiltered }
+            } else dirFiltered
             for (seg in matching) {
                 if (seg.points.size >= 2) {
                     allSegs.add(seg.points)
@@ -12681,14 +12966,39 @@ class MapViewModel @Inject constructor(
                 wantOpposite = filter == StopDirectionFilter.OPPOSITE
             )
         }
+        val updatedRamals = if (tracked != null && routesToUse.isNotEmpty() && _state.value.selected?.location != null) {
+            val loc = _state.value.selected!!.location
+            val (lineNum, richSegs, color) = routesToUse.first()
+            val baseSentido = currentStopSentidoByLine[lineNum]
+            val targetSentido = when {
+                filter == StopDirectionFilter.BOTH -> null
+                baseSentido == null -> null
+                filter == StopDirectionFilter.OPPOSITE -> 1 - baseSentido
+                else -> baseSentido
+            }
+            app.vela.core.data.transporteya.TransporteYaClient.buildRamalOptionsNearStop(
+                routePath = app.vela.core.data.transporteya.TransporteYaClient.RoutePath(
+                    segments = richSegs.map { it.points },
+                    colorHex = color,
+                    richSegments = richSegs,
+                ),
+                cleanLine = lineNum,
+                stopLat = loc.lat,
+                stopLng = loc.lng,
+                targetSentido = targetSentido,
+                vehicles = filteredBuses,
+            )
+        } else _state.value.busRamalOptions
         _state.update { st ->
             if (st.selected?.id != ownerId) st
             else st.copy(
                 stopDirectionFilter = filter,
+                busRamalOptions = if (st.routeDetail != null) updatedRamals else st.busRamalOptions,
                 busRouteSegments = if (allSegs.isNotEmpty()) allSegs else st.busRouteSegments,
                 busRouteColor = allColors.firstOrNull() ?: st.busRouteColor,
                 busRouteSegmentColors = if (allColors.isNotEmpty()) allColors else st.busRouteSegmentColors,
-                liveBuses = if (st.trackedBusLine == null) filteredBuses else st.liveBuses,
+                liveBuses = if (st.trackedBusLine == null || st.trackedBusLine == tracked) filteredBuses else st.liveBuses,
+                liveEtaByLine = computeLiveEtaByLine(filteredBuses, st.selected?.location),
             )
         }
     }
@@ -12734,13 +13044,13 @@ class MapViewModel @Inject constructor(
         reviewsJob?.cancel()
         stopRoutesJob?.cancel()
         stopBusesJob?.cancel()
+        busPollingJob?.cancel()
+        if (stop.isTren) trainEtasJob?.cancel()
         currentStopRichRoutes = emptyList()
         currentStopSentidoByLine = emptyMap()
         currentStopBearings = stop.directionBearings
         currentStopRawBuses = emptyList()
         _state.update {
-            val clearPrevRoutes = it.trackedBusLine == null || it.trackedBusLine == "*"
-            val clearPrevBuses = it.trackedBusLine == null
             it.copy(
                 selected = placeholder,
                 results = emptyList(),
@@ -12759,61 +13069,47 @@ class MapViewModel @Inject constructor(
                 pickingOrigin = false, pickingDest = false,
                 pickingStop = false,
                 directionsOpen = false,
-                liveBuses = if (clearPrevBuses) emptyList() else it.liveBuses,
-                busRouteSegments = if (clearPrevRoutes) emptyList() else it.busRouteSegments,
-                busRouteColor = if (clearPrevRoutes) null else it.busRouteColor,
-                busRouteSegmentColors = if (clearPrevRoutes) emptyList() else it.busRouteSegmentColors,
+                trackedBusLine = null,
+                liveBuses = emptyList(),
+                liveEtaByLine = emptyMap(),
+                busRamalOptions = emptyList(),
+                selectedBusRamalKey = null,
+                busRouteSegments = emptyList(),
+                busRouteColor = null,
+                busRouteSegmentColors = emptyList(),
+                expectedBusTrace = emptyList(),
+                expectedBusId = null,
             )
         }
         if (offlineNow()) { showCachedBoard(placeholder); return }
 
-        if (!stop.isSubte && !stop.isTren && stop.lineas.isNotEmpty()) {
-            pollStopLiveBuses(placeholder.id, stop.lineas)
-        }
-
         suspend fun loadStopRoutesForLines(rawLines: List<String>) {
             if (stop.isSubte || stop.isTren) return
-            val distinctBaseLines = rawLines
+            val primaryLine = rawLines
                 .map { app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(it) }
-                .filter { it.isNotBlank() && it.any { c -> c.isDigit() } }
-                .distinct()
-                .take(8)
-            if (distinctBaseLines.isEmpty()) return
-            val routes = coroutineScope {
-                distinctBaseLines.map { lineNum ->
-                    async(Dispatchers.IO) {
-                        val path = runCatching {
-                            app.vela.core.data.transporteya.TransporteYaClient.getRoutePath(http, lineNum)
-                        }.getOrNull()
-                        val color = path?.colorHex ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(lineNum)
-                        val resolvedSentido = if (path != null) {
-                            app.vela.core.data.transporteya.TransporteYaClient.resolveStopSentidoForLine(
-                                routePath = path,
-                                stopLat = stop.lat,
-                                stopLng = stop.lon,
-                                stopBearings = stop.directionBearings,
-                                cleanLine = lineNum
-                            )
-                        } else null
-                        Triple(lineNum, path?.richSegments ?: emptyList(), Pair(color, resolvedSentido))
+                .firstOrNull { it.isNotBlank() && it.any { c -> c.isDigit() } }
+                ?: return
+            val path = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (app.vela.core.data.stm.MontevideoStmClient.isInCoverage(stop.lat, stop.lon)) {
+                        app.vela.core.data.stm.MontevideoStmClient.getRoutePath(rawLines.first())
+                    } else {
+                        app.vela.core.data.transporteya.TransporteYaClient.getRoutePath(http, primaryLine)
                     }
-                }.awaitAll()
-            }
-            val richList = mutableListOf<Triple<String, List<app.vela.core.data.transporteya.TransporteYaClient.RouteSegment>, String>>()
-            val sentidoMap = mutableMapOf<String, Int>()
-            for ((lineNum, richSegs, meta) in routes) {
-                val (color, resolvedSentido) = meta
-                if (richSegs.isNotEmpty()) {
-                    richList.add(Triple(lineNum, richSegs, color))
-                }
-                if (resolvedSentido != null) {
-                    sentidoMap[lineNum] = resolvedSentido
-                }
-            }
-            if (richList.isNotEmpty() && _state.value.selected?.id == placeholder.id) {
-                currentStopRichRoutes = richList
-                currentStopSentidoByLine = sentidoMap
-                val hasDir = sentidoMap.isNotEmpty() || stop.directionBearings.isNotEmpty()
+                }.getOrNull()
+            } ?: return
+            val color = path.colorHex ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(primaryLine)
+            val resolvedSentido = app.vela.core.data.transporteya.TransporteYaClient.resolveStopSentidoForLine(
+                routePath = path,
+                stopLat = stop.lat,
+                stopLng = stop.lon,
+                stopBearings = stop.directionBearings,
+                cleanLine = primaryLine
+            )
+            if (path.richSegments.isNotEmpty() && _state.value.selected?.id == placeholder.id) {
+                currentStopRichRoutes = listOf(Triple(primaryLine, path.richSegments, color))
+                currentStopSentidoByLine = if (resolvedSentido != null) mapOf(primaryLine to resolvedSentido) else emptyMap()
+                val hasDir = resolvedSentido != null || stop.directionBearings.isNotEmpty()
                 _state.update { st ->
                     if (st.selected?.id != placeholder.id) st
                     else st.copy(stopHasDirectionInfo = hasDir)
@@ -12822,10 +13118,17 @@ class MapViewModel @Inject constructor(
             }
         }
 
+        if (!stop.isSubte && !stop.isTren && stop.lineas.isNotEmpty()) {
+            pollStopLiveBuses(placeholder.id, stop.lineas)
+        }
+
         stopRoutesJob = viewModelScope.launch {
-            // 1. Trazar inmediatamente los recorridos punteados de las líneas conocidas de la parada
+            // 1. Trazar inmediatamente la primera línea conocida de la parada (sin saturar el mapa)
+            var drawnLine: String? = null
             if (stop.lineas.isNotEmpty()) {
-                launch { loadStopRoutesForLines(stop.lineas) }
+                val firstClean = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(stop.lineas.first())
+                if (firstClean.isNotBlank()) drawnLine = firstClean
+                launch { loadStopRoutesForLines(listOf(stop.lineas.first())) }
             }
             // 2. Obtener arribos en tiempo real y fusionar con las líneas de la parada
             val board = withContext(Dispatchers.IO) {
@@ -12847,6 +13150,9 @@ class MapViewModel @Inject constructor(
                 }
                 else -> initialBoard
             }
+            val liveBadgeSummary = if (stop.isTren || stop.isSubte) {
+                app.vela.core.data.transporteya.TransporteYaClient.formatBoardLiveSummary(mergedBoard)
+            } else null
             _state.update { st ->
                 if (st.selected?.id != placeholder.id) st
                 else st.copy(
@@ -12854,14 +13160,19 @@ class MapViewModel @Inject constructor(
                     stopDeparturesLoading = false,
                     stopDeparturesFor = placeholder.id,
                     stopDeparturesCachedAt = null,
+                    trainEtaByStopId = if (!liveBadgeSummary.isNullOrBlank()) {
+                        st.trainEtaByStopId + (stop.stopId to liveBadgeSummary)
+                    } else st.trainEtaByStopId,
                 )
             }
-            // Si el board descubrió líneas adicionales (o la parada no tenía líneas precargadas), trazar sus recorridos y colectivos en vivo
-            val discoveredLines = (stop.lineas + (mergedBoard?.lines?.mapNotNull { it.label } ?: emptyList())).distinct()
-            if (discoveredLines.size > stop.lineas.distinct().size || _state.value.busRouteSegments.isEmpty()) {
-                loadStopRoutesForLines(discoveredLines)
+            // Resaltar en el mapa la línea que llega PRIMERO (si difiere de la precargada o aún no se dibujó)
+            val soonestLabel = mergedBoard?.lines?.firstOrNull()?.label
+                ?: stop.lineas.firstOrNull()
+            val soonestClean = soonestLabel?.let { app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(it) }
+            if (!soonestLabel.isNullOrBlank() && (soonestClean != drawnLine || _state.value.busRouteSegments.isEmpty())) {
+                loadStopRoutesForLines(listOf(soonestLabel))
                 if (!stop.isSubte && !stop.isTren) {
-                    pollStopLiveBuses(placeholder.id, discoveredLines)
+                    pollStopLiveBuses(placeholder.id, (stop.lineas + listOf(soonestLabel)).distinct())
                 }
             }
             if (mergedBoard != null && mergedBoard.lines.isNotEmpty()) {

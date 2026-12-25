@@ -306,6 +306,7 @@ fun PlaceSheet(
     stopDirectionFilter: app.vela.ui.map.StopDirectionFilter = app.vela.ui.map.StopDirectionFilter.THIS_DIRECTION,
     stopHasDirectionInfo: Boolean = false,
     onCycleStopDirection: () -> Unit = {},
+    liveEtaByLine: Map<String, String> = emptyMap(),
     onTapRoute: (app.vela.core.model.StopDepartureLine) -> Unit = {},
     onClose: () -> Unit,
     onToggleSave: () -> Unit,
@@ -1239,6 +1240,7 @@ fun PlaceSheet(
                 directionFilter = stopDirectionFilter,
                 hasDirectionInfo = stopHasDirectionInfo,
                 onCycleDirection = onCycleStopDirection,
+                liveEtaByLine = liveEtaByLine,
             )
             // A bike-share station: its free bikes and docks (SPEC 8, Bike-share stations).
             place.bikeShare?.let { BikeShareLine(it, ink, dim) }
@@ -2597,6 +2599,19 @@ private fun departsInLabel(depEpochSec: Long?, nowSec: Long): String? {
 }
 
 @Composable
+private fun departsInRangeLabel(depEpochSec: Long?, nowSec: Long, realtime: Boolean): String? {
+    val dep = depEpochSec ?: return null
+    val diff = dep - nowSec
+    if (diff < -60L || diff > 90L * 60L) return null
+    if (diff <= 60L) return stringResource(R.string.place_transit_now)
+    val mins = ((diff + 30L) / 60L).toInt()
+    if (mins >= 60) return stringResource(R.string.place_transit_in_duration, formatDuration(diff.toDouble()))
+    val low = maxOf(1, mins - 1)
+    val high = mins + if (realtime) 2 else 3
+    return "$low-$high minutos"
+}
+
+@Composable
 private fun TransitRow(
     t: TransitItinerary,
     nowSec: Long,
@@ -2916,6 +2931,7 @@ private fun StopDepartureBoard(
     directionFilter: app.vela.ui.map.StopDirectionFilter = app.vela.ui.map.StopDirectionFilter.THIS_DIRECTION,
     hasDirectionInfo: Boolean = false,
     onCycleDirection: () -> Unit = {},
+    liveEtaByLine: Map<String, String> = emptyMap(),
 ) {
     if (d == null && !loading) return
     Spacer(Modifier.height(14.dp))
@@ -2927,6 +2943,9 @@ private fun StopDepartureBoard(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Sym.DirectionsTransit, contentDescription = null, tint = dim, modifier = Modifier.size(18.dp))
             Text(stringResource(R.string.place_departures), style = MaterialTheme.typography.titleSmall, color = ink)
+            if (loading && d != null) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
+            }
         }
         if (hasDirectionInfo) {
             val dirLabel = when (directionFilter) {
@@ -2981,9 +3000,11 @@ private fun StopDepartureBoard(
     // Google-style clean list: plain tappable rows separated by hairline dividers (no per-row
     // chevron - the row itself opens the route, and its Material ripple is the affordance).
     Column(Modifier.padding(top = 6.dp)) {
-        val lines = d.lines.take(24)
+        val lines = d.lines
         lines.forEachIndexed { i, line ->
-            DepartureLineRow(line, nowSec, ink, dim, onTapRoute)
+            val cleanKey = line.label?.let { app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(it) }
+            val fallbackEta = cleanKey?.let { liveEtaByLine[it] } ?: line.label?.let { liveEtaByLine[it] }
+            DepartureLineRow(line, nowSec, ink, dim, onTapRoute, fallbackEta)
             if (i < lines.lastIndex) {
                 HorizontalDivider(
                     color = SheetPalette.row(dark),
@@ -3002,6 +3023,7 @@ private fun DepartureLineRow(
     ink: Color,
     dim: Color,
     onTapRoute: (app.vela.core.model.StopDepartureLine) -> Unit = {},
+    fallbackEta: String? = null,
 ) {
     Column(
         Modifier
@@ -3044,7 +3066,7 @@ private fun DepartureLineRow(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 val next = line.upcoming.first()
                 val live = next.realtime
-                val countdown = departsInLabel(next.epochSec, nowSec)
+                val countdown = departsInRangeLabel(next.epochSec, nowSec, live)
                 Text(
                     next.clockText.orEmpty(),
                     style = MaterialTheme.typography.bodyMedium,
@@ -3097,6 +3119,16 @@ private fun DepartureLineRow(
                     }
                 }
             }
+        } else if (!fallbackEta.isNullOrBlank()) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.size(6.dp).clip(CircleShape).background(SheetPalette.TrafficGreen))
+                Text(
+                    "Próximo en $fallbackEta",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = SheetPalette.TrafficGreen,
+                )
+            }
         }
     }
 }
@@ -3116,6 +3148,12 @@ fun RouteDetailSheet(
     loading: Boolean,
     onClose: () -> Unit,
     onStopTap: (TransitStopTime) -> Unit,
+    directionFilter: app.vela.ui.map.StopDirectionFilter = app.vela.ui.map.StopDirectionFilter.THIS_DIRECTION,
+    hasDirectionInfo: Boolean = false,
+    onCycleDirection: () -> Unit = {},
+    busRamalOptions: List<app.vela.core.data.transporteya.TransporteYaClient.BusRamalOption> = emptyList(),
+    selectedBusRamalKey: String? = null,
+    onSelectBusRamal: (String?) -> Unit = {},
 ) {
     BackHandler(enabled = app.vela.ui.LocalSheetActive.current, onBack = onClose)
     // D-pad: place focus on the back arrow when the sheet opens (same convention as the reviews page),
@@ -3138,19 +3176,47 @@ fun RouteDetailSheet(
             step?.alightStop?.let { a -> if (mid.none { it.name == a.name } && step.boardStop?.name != a.name) add(a) }
         }
     }
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-        // Área superior táctil para ver el mapa o volver
+    Column(Modifier.fillMaxSize()) {
+        // Área superior táctil para ver el mapa o volver + botón flotante de sentido
         Box(
             Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.42f)
-                .align(Alignment.TopCenter)
+                .weight(0.54f)
                 .clickable { onClose() }
-        )
+        ) {
+            if (hasDirectionInfo) {
+                val dirLabel = when (directionFilter) {
+                    app.vela.ui.map.StopDirectionFilter.THIS_DIRECTION -> "Este sentido"
+                    app.vela.ui.map.StopDirectionFilter.OPPOSITE -> "Sentido contrario"
+                    app.vela.ui.map.StopDirectionFilter.BOTH -> "Ambos sentidos"
+                }
+                val active = directionFilter != app.vela.ui.map.StopDirectionFilter.BOTH
+                Surface(
+                    onClick = onCycleDirection,
+                    shape = CircleShape,
+                    shadowElevation = 6.dp,
+                    color = if (active) MaterialTheme.colorScheme.primaryContainer else if (dark) SheetDark else SheetLight,
+                    contentColor = if (active) MaterialTheme.colorScheme.onPrimaryContainer else ink,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = 10.dp)
+                        .dpadHighlight(CircleShape),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(Sym.SwapVert, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text(dirLabel, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.58f)
+                .weight(0.46f)
                 .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                 .coversMap(),
             color = if (dark) SheetDark else SheetLight,
@@ -3184,7 +3250,6 @@ fun RouteDetailSheet(
                         modifier = Modifier.weight(1f),
                     )
                 }
-                }
                 step?.numStops?.let { n ->
                     Text(
                         pluralStringResource(R.plurals.place_transit_stops, n, n),
@@ -3193,20 +3258,102 @@ fun RouteDetailSheet(
                     )
                 }
                 HorizontalDivider(color = SheetPalette.row(dark))
-                if (stops.isEmpty()) {
+                if (busRamalOptions.isNotEmpty()) {
+                    LazyColumn(
+                        Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        item {
+                            val subtitle = if (selectedBusRamalKey != null) {
+                                "Mostrando ramal $selectedBusRamalKey · tocá de nuevo para ver todos"
+                            } else {
+                                "Tocá un ramal para ver solo su recorrido en el mapa"
+                            }
+                            Text(
+                                subtitle,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = dim,
+                                modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
+                            )
+                        }
+                        itemsIndexed(busRamalOptions) { _, opt ->
+                            val isSelected = opt.key == selectedBusRamalKey
+                            val pillBg = parseHexColor(opt.colorHex) ?: MaterialTheme.colorScheme.primary
+                            val isLightPill = (0.299f * pillBg.red + 0.587f * pillBg.green + 0.114f * pillBg.blue) > 0.7f
+                            Surface(
+                                onClick = { onSelectBusRamal(opt.key) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f) else SheetPalette.row(dark),
+                                border = if (isSelected) androidx.compose.foundation.BorderStroke(1.5.dp, pillBg) else null,
+                                modifier = Modifier.fillMaxWidth().dpadHighlight(RoundedCornerShape(12.dp)),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Surface(
+                                        color = pillBg,
+                                        shape = RoundedCornerShape(8.dp),
+                                    ) {
+                                        Text(
+                                            opt.badge,
+                                            color = if (isLightPill) Color(0xFF102033) else Color.White,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            opt.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = ink,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (!opt.etaText.isNullOrBlank()) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            ) {
+                                                Box(Modifier.size(6.dp).clip(CircleShape).background(SheetPalette.TrafficGreen))
+                                                Text(
+                                                    "Próximo en ${opt.etaText}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = SheetPalette.TrafficGreen,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (isSelected) {
+                                        Icon(
+                                            Sym.Check,
+                                            contentDescription = null,
+                                            tint = pillBg,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (stops.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         if (loading || step == null) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                         else Text(stringResource(R.string.route_detail_unavailable), style = MaterialTheme.typography.bodyMedium, color = dim)
                     }
-                    return@Column
-                }
-                // Open ON the boarding stop; the already-passed stops are a scroll-up away.
-                val listState = rememberLazyListState(initialFirstVisibleItemIndex = prior.size)
-                LazyColumn(Modifier.fillMaxSize().padding(horizontal = 4.dp), state = listState) {
-                    itemsIndexed(stops) { i, stop ->
-                        val isBoard = i == prior.size
-                        val isLast = i == stops.lastIndex
-                        RouteStopRow(stop, lineColor, ink, dim, isBoard, isLast, dark, past = i < prior.size, isTop = i == 0, onClick = { onStopTap(stop) })
+                } else {
+                    // Open ON the boarding stop; the already-passed stops are a scroll-up away.
+                    val listState = rememberLazyListState(initialFirstVisibleItemIndex = prior.size)
+                    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 4.dp), state = listState) {
+                        itemsIndexed(stops) { i, stop ->
+                            val isBoard = i == prior.size
+                            val isLast = i == stops.lastIndex
+                            RouteStopRow(stop, lineColor, ink, dim, isBoard, isLast, dark, past = i < prior.size, isTop = i == 0, onClick = { onStopTap(stop) })
+                        }
                     }
                 }
             }

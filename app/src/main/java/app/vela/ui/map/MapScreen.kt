@@ -2064,7 +2064,7 @@ fun MapScreen(
 
             // The place sheet yields while Street View is up - the pano takes the top half and the
             // bottom half must stay pure map (the pose cone), not a sheet.
-            BottomOverlay.PLACE -> PlaceSheet(
+            BottomOverlay.PLACE -> if (state.routeDetail == null && !state.routeDetailLoading) PlaceSheet(
                 place = state.selected!!,
                 resolving = state.tapResolvingFor != null && state.tapResolvingFor == state.selected?.id,
                 unlinked = state.tapUnlinkedFor != null && state.tapUnlinkedFor == state.selected?.id,
@@ -2097,6 +2097,7 @@ fun MapScreen(
                 stopDirectionFilter = state.stopDirectionFilter,
                 stopHasDirectionInfo = state.stopHasDirectionInfo && state.stopDeparturesFor == state.selected?.id,
                 onCycleStopDirection = vm::cycleStopDirectionFilter,
+                liveEtaByLine = state.liveEtaByLine,
                 onTapRoute = vm::openRouteDetail,
                 onClose = { sheetMenuAsk = null; vm.clearSelection() },
                 onToggleSave = vm::toggleSave,
@@ -2470,6 +2471,12 @@ fun MapScreen(
                 loading = snapshot.routeDetailLoading,
                 onClose = vm::closeRouteDetail,
                 onStopTap = vm::openRouteStop,
+                directionFilter = snapshot.stopDirectionFilter,
+                hasDirectionInfo = snapshot.stopHasDirectionInfo,
+                onCycleDirection = vm::cycleStopDirectionFilter,
+                busRamalOptions = snapshot.busRamalOptions,
+                selectedBusRamalKey = snapshot.selectedBusRamalKey,
+                onSelectBusRamal = vm::selectBusRamal,
             )
         }
 
@@ -4076,10 +4083,11 @@ private fun MapSurface(
         busRouteSegments = state.busRouteSegments,
         busRouteColor = state.busRouteColor,
         busRouteSegmentColors = state.busRouteSegmentColors,
+        trainEtaByStopId = state.trainEtaByStopId,
         // Hide the tapped stop's own badge while it is selected - the red selected-place pin
         // drops at the same coordinate and the two bus glyphs stacked read as a glitch
         // (user 2026-07-13). Structural list equality keeps the identity gate quiet.
-        transitStops = state.transitStops.filter { st -> state.selected?.id != "gtfs:${st.stopId}" && app.vela.ui.TransitLayer.showsStop(st.modes) },
+        transitStops = state.transitStops.filter { st -> (st.isTren || st.isSubte || state.selected?.id != "gtfs:${st.stopId}") && app.vela.ui.TransitLayer.showsStop(st.modes) },
         onTransitStopTap = vm::onTransitStopTap,
         // Off during a drive, and the open station's badge steps aside for its pin like a stop's.
         bikeStations = when {

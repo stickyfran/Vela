@@ -154,6 +154,20 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         app.vela.offline.RoadNameTileSource.install(this) // street names for LineNamer (issue #478)
         app.vela.core.data.transporteya.TransporteYaClient.cacheDir = cacheDir
         CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                val outFile = java.io.File(filesDir, "stm_uy.sqlite")
+                if (!outFile.exists() || outFile.length() == 0L) {
+                    val tmpFile = java.io.File(filesDir, "stm_uy.sqlite.tmp")
+                    assets.open("stm_uy.sqlite.gz").use { raw ->
+                        java.util.zip.GZIPInputStream(raw).use { gz ->
+                            tmpFile.outputStream().use { out -> gz.copyTo(out) }
+                        }
+                    }
+                    if (outFile.exists()) outFile.delete()
+                    tmpFile.renameTo(outFile)
+                }
+                app.vela.core.data.stm.MontevideoStmClient.dbFile = outFile
+            }
             app.vela.core.data.transporteya.TransporteYaClient.preloadStopsAsync(okhttp3.OkHttpClient())
         }
         Units.init(this)
