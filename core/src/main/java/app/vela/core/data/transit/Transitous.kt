@@ -116,7 +116,15 @@ object Transitous {
         includeBus: Boolean = true
     ): List<MapStop>? {
         if (!includeSubteTren && !includeBus) return emptyList()
-        if (app.vela.core.data.transporteya.TransporteYaClient.isInCoverage((south + north) / 2.0, (west + east) / 2.0)) {
+        val midLat = (south + north) / 2.0
+        val midLng = (west + east) / 2.0
+        if (app.vela.core.data.stm.MontevideoStmClient.isInCoverage(midLat, midLng)) {
+            if (includeBus) {
+                val stmStops = app.vela.core.data.stm.MontevideoStmClient.getStopsInBox(south, west, north, east)
+                if (stmStops.isNotEmpty()) return stmStops
+            } else return emptyList()
+        }
+        if (app.vela.core.data.transporteya.TransporteYaClient.isInCoverage(midLat, midLng)) {
             val subteTren = if (includeSubteTren) {
                 app.vela.core.data.transporteya.TransporteYaClient.getSubteTrenStopsInBox(http, south, west, north, east)
             } else emptyList()
@@ -128,6 +136,7 @@ object Transitous {
                         stopId = it.id,
                         lat = it.latitud,
                         lon = it.longitud,
+                        modes = listOf("BUS"),
                         lineas = it.resolvedLines(),
                         directionBearings = it.direcciones.mapNotNull { d ->
                             val b = d.bearing ?: return@mapNotNull null
@@ -768,8 +777,24 @@ object Transitous {
      *  service answers for them, the stops it links to them included. A stop with no metro or train
      *  mode shows its own departures only ([ownTimes]). */
     fun boardFor(http: OkHttpClient, stop: MapStop, timeEpochSec: Long? = null): StopDepartures? {
+        // En Montevideo / área metropolitana (Uruguay), usar STM offline + GPS en vivo
+        if (timeEpochSec == null && app.vela.core.data.stm.MontevideoStmClient.isInCoverage(stop.lat, stop.lon)) {
+            val stmBoard = app.vela.core.data.stm.MontevideoStmClient.getStopDepartures(http, stop.stopId, stop.name, stop.lat, stop.lon)
+            if (stmBoard != null && stmBoard.lines.isNotEmpty()) return stmBoard
+        }
         // En Argentina / AMBA, intentar primero obtener los arribos en tiempo real con Transporte YA
         if (timeEpochSec == null && app.vela.core.data.transporteya.TransporteYaClient.isInCoverage(stop.lat, stop.lon)) {
+            if (stop.isTren) {
+                val trainBoard = app.vela.core.data.transporteya.TransporteYaClient.getTrainStationDepartures(http, stop)
+                if (trainBoard != null && trainBoard.lines.isNotEmpty()) return trainBoard
+                // Fallback a Transitous GTFS por coordenadas (cubre Metrovías/Urquiza y Ferrovías/Belgrano Norte)
+                return board(http, stop.lat, stop.lon, timeEpochSec)
+            }
+            if (stop.isSubte) {
+                val subteBoard = app.vela.core.data.transporteya.TransporteYaClient.getSubteStationDepartures(http, stop)
+                if (subteBoard != null && subteBoard.lines.isNotEmpty()) return subteBoard
+                return board(http, stop.lat, stop.lon, timeEpochSec)
+            }
             val tyBoard = app.vela.core.data.transporteya.TransporteYaClient.getStopDepartures(http, stop.stopId, stop.name, stop.siblingIds)
             if (tyBoard != null && tyBoard.lines.isNotEmpty()) return tyBoard
         }
@@ -895,6 +920,8 @@ object Transitous {
 
     fun board(http: OkHttpClient, lat: Double, lng: Double, timeEpochSec: Long? = null): StopDepartures? {
         if (timeEpochSec == null && app.vela.core.data.transporteya.TransporteYaClient.isInCoverage(lat, lng)) {
+            val trainBoard = app.vela.core.data.transporteya.TransporteYaClient.getTrainStationDeparturesNear(http, lat, lng)
+            if (trainBoard != null && trainBoard.lines.isNotEmpty()) return trainBoard
             val nearest = app.vela.core.data.transporteya.TransporteYaClient.findNearestStop(http, lat, lng)
             if (nearest != null) {
                 val tyBoard = app.vela.core.data.transporteya.TransporteYaClient.getStopDepartures(http, nearest.id, nearest.nombre)
@@ -915,7 +942,6 @@ object Transitous {
             .distinct()
         val times = timesFor(http, ids, timeEpochSec).ifEmpty { return null }
         return buildBoard(times, stationName = nearest.name)
-    }
     }
 
     /** A metro, subway or train stop: the kind of station a same-name bus stop stays apart from. */
@@ -950,12 +976,6 @@ object Transitous {
             }
         }
 
-    /** [stopKey] without the words that only say it is a station ("Underground Station"). */
-    fun stationKey(name: String): String =
-        stopKey(name).split('|').map { part -> part.split(' ').filter { it !in STATION_WORDS }.joinToString(" ") }
-            .filter { it.isNotEmpty() }.sorted().joinToString("|")
-
-    private val STATION_WORDS = setOf("station", "stn", "underground", "tube", "metro", "subway", "railway", "rail", "train")
 
     /**
      * One map icon per stop or station, from the stops of a `map/stops` reply (SPEC 8, Stops and
@@ -1293,6 +1313,8 @@ object Transitous {
             lon = group.sumOf { it.lon } / group.size,
             siblingIds = (ids.drop(1) + group.flatMap { it.siblingIds }).distinct().filter { it != ids[0] },
             modes = group.flatMap { it.modes }.distinct(),
+            lineas = group.flatMap { it.lineas }.distinct(),
+            directionBearings = buildMap { for (st in group) putAll(st.directionBearings) },
         )
     }
 

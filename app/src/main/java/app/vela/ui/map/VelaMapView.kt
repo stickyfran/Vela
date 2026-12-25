@@ -589,6 +589,10 @@ private var lastAppliedFlock: List<app.vela.core.data.AlprCamera>? = null
 private var lastAppliedSpeedCams: List<app.vela.core.data.SpeedCamera>? = null
 private var lastAppliedTransitStops: List<app.vela.core.data.transit.Transitous.MapStop>? = null
 private var lastAppliedTransitLines: List<app.vela.core.data.transporteya.TransporteYaClient.TransitNetworkLine>? = null
+private var lastAppliedTrainEtas: Map<String, String>? = null
+private var lastAppliedShowBusPills: Boolean? = null
+private var lastStyleForImages: Style? = null
+private val addedStyleImages = mutableSetOf<String>()
 private var lastAppliedTransitOn: Boolean? = null
 private var lastAppliedLiveBusesRaw: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition>? = null
 private var currentLiveBuses: List<app.vela.core.data.transporteya.TransporteYaClient.VehiclePosition> = emptyList()
@@ -1053,6 +1057,7 @@ fun VelaMapView(
     bikeStations: List<app.vela.core.data.transit.Transitous.BikeStation> = emptyList(), // bike-share stations, empty while the layer is off
     onBikeStationTap: (app.vela.core.data.transit.Transitous.BikeStation) -> Unit = {},
     tyTransitLines: List<app.vela.core.data.transporteya.TransporteYaClient.TransitNetworkLine> = emptyList(),
+    trainEtaByStopId: Map<String, String> = emptyMap(),
     navBannerBottomPx: Int = 0, // measured screen-Y of the maneuver banner's bottom edge; drops the compass below it during nav
     navBarTopPx: Float = 0f, // the nav bar's top edge in window px (0 = unknown); passed street bubbles fade out above it
     // Compass tap: return true to CONSUME (nav uses it to toggle heading-up/north-up); false runs
@@ -2840,10 +2845,25 @@ fun VelaMapView(
     val accentMetro = transitMetro && transitLines.none { it.kind == app.vela.core.data.transit.Transitous.Kind.METRO }
     val accentTrains = transitTrains && transitLines.none { it.kind == app.vela.core.data.transit.Transitous.Kind.TRAIN }
     val driveNavNow = driveLive && navDriveMode
-    LaunchedEffect(transitLines, transitOn, transitMetro, transitTrains, styleRef, driveNavNow, darkTheme) {
+    LaunchedEffect(transitLines, tyTransitLines, transitOn, transitMetro, transitTrains, styleRef, driveNavNow, darkTheme) {
         val style = styleRef ?: return@LaunchedEffect
-        runCatching { ensureTransitLines(style, if (transitOn && !driveNavNow) transitLines else emptyList(), transitMetro, transitTrains, darkTheme) }
-        runCatching { ensureTransit(style, transitOn, accentMetro, accentTrains) }
+        val showBaseAccent = tyTransitLines.isEmpty()
+        val baseLines = if (transitOn && !driveNavNow && showBaseAccent) transitLines else emptyList()
+        runCatching { ensureTransitLines(style, baseLines, transitMetro, transitTrains, darkTheme) }
+        runCatching { ensureTransit(style, transitOn, accentMetro && showBaseAccent, accentTrains && showBaseAccent) }
+        if (transitOn && tyTransitLines.isNotEmpty()) {
+            val features = tyTransitLines.filter { it.points.size >= 2 }.map { line ->
+                Feature.fromGeometry(LineString.fromLngLats(line.points.map { Point.fromLngLat(it.lng, it.lat) })).apply {
+                    addStringProperty("color", line.colorHex)
+                    addStringProperty("line_name", line.name)
+                }
+            }
+            runCatching {
+                style.getSourceAs<GeoJsonSource>(TRANSIT_NETWORK_SRC)?.setGeoJson(FeatureCollection.fromFeatures(features))
+                lastAppliedTransitLines = tyTransitLines
+                lastAppliedTransitOn = transitOn
+            }
+        }
     }
     // Bike-share stations (SPEC 8): their own source and layer, rebuilt on a new style or theme.
     LaunchedEffect(bikeStations, styleRef, darkTheme, amoled, poiIconScale, poiLabelScale) {
@@ -6107,7 +6127,7 @@ fun VelaMapView(
                 }
                 if (satelliteOn) applySatelliteLabels(style) else sinkWaterLabels(style)
                 emphasizeShields(context, style)
-                applyData(map, style, context, darkTheme, ambientCoversView, routePolyline, routeColor, routeDashed, routeTrafficSpans, alternates, altColor, markers, ambientPois, trafficControls, flockCameras, speedCameras, liveBuses, busRouteSegments, busRouteColor, busRouteSegmentColors, expectedBusTrace, transitStops, mePaint, meBearing, myAccuracyM, locationStale, previewTarget, routeProgress, navMode, navDriveMode, parkingSpot, savedPins, poisEnabled, svPose, tyTransitLines, transitOn)
+                applyData(map, style, context, darkTheme, ambientCoversView, routePolyline, routeColor, routeDashed, routeTrafficSpans, alternates, altColor, markers, ambientPois, trafficControls, flockCameras, speedCameras, liveBuses, busRouteSegments, busRouteColor, busRouteSegmentColors, expectedBusTrace, transitStops, mePaint, meBearing, myAccuracyM, locationStale, previewTarget, routeProgress, navMode, navDriveMode, driveLive = driveLive, parkingSpot = parkingSpot, savedPins = savedPins, poisEnabled = poisEnabled, svPose = svPose, tyTransitLines = tyTransitLines, transitOn = transitOn, trainEtaByStopId = trainEtaByStopId)
                 ensureSatellite(style, satelliteOn)
                 ensureNavRoadLabels(style, driveLive, darkTheme, context.resources.displayMetrics.density, navLabelExclude)
                 // The traffic raster is Google's tile server; off entirely without Google, and
@@ -6121,7 +6141,7 @@ fun VelaMapView(
             }
         } else {
             styleRef?.let {
-                applyData(map, it, context, darkTheme, ambientCoversView, routePolyline, routeColor, routeDashed, routeTrafficSpans, alternates, altColor, markers, ambientPois, trafficControls, flockCameras, speedCameras, liveBuses, busRouteSegments, busRouteColor, busRouteSegmentColors, expectedBusTrace, transitStops, mePaint, meBearing, myAccuracyM, locationStale, previewTarget, routeProgress, navMode, navDriveMode, parkingSpot, savedPins, poisEnabled, svPose, tyTransitLines, transitOn)
+                applyData(map, it, context, darkTheme, ambientCoversView, routePolyline, routeColor, routeDashed, routeTrafficSpans, alternates, altColor, markers, ambientPois, trafficControls, flockCameras, speedCameras, liveBuses, busRouteSegments, busRouteColor, busRouteSegmentColors, expectedBusTrace, transitStops, mePaint, meBearing, myAccuracyM, locationStale, previewTarget, routeProgress, navMode, navDriveMode, driveLive = driveLive, parkingSpot = parkingSpot, savedPins = savedPins, poisEnabled = poisEnabled, svPose = svPose, tyTransitLines = tyTransitLines, transitOn = transitOn, trainEtaByStopId = trainEtaByStopId)
                 // AUDIT FIX 3e (2026-07-15): the ensure* helpers are idempotent but each call
                 // probes the style over JNI (getLayer/getSource) - per recomposition, that's
                 // four probe sets during every camera flight for nothing. They only need to run
@@ -7401,10 +7421,10 @@ PropertyFactory.iconPadding(2f),
         style.addSource(GeoJsonSource(TRANSIT_STOPS_SRC, GeoJsonOptions().withMaxZoom(18)))
         val stopSize = Expression.interpolate(
             Expression.linear(), Expression.zoom(),
-            Expression.stop(11f, 0.85f),
-            Expression.stop(14f, 0.95f),
-            Expression.stop(16f, 1.05f),
-            Expression.stop(18f, 1.25f),
+            Expression.stop(11f, 0.72f),
+            Expression.stop(13.5f, 0.85f),
+            Expression.stop(15f, 0.98f),
+            Expression.stop(17f, 1.15f),
         )
         style.addLayer(
             SymbolLayer(TRANSIT_STOPS_LAYER, TRANSIT_STOPS_SRC).apply {
@@ -7422,7 +7442,7 @@ PropertyFactory.iconPadding(2f),
                                 ),
                             ),
                             Expression.stop(
-                                15.8f,
+                                15.2f,
                                 Expression.coalesce(
                                     Expression.get("icon_id_extended"),
                                     Expression.get("icon_id_compact"),
@@ -7439,7 +7459,8 @@ PropertyFactory.iconPadding(2f),
                     PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
                     PropertyFactory.iconAllowOverlap(false),
                     PropertyFactory.iconIgnorePlacement(false),
-                    PropertyFactory.iconPadding(2f),
+                    PropertyFactory.iconPadding(1f),
+                    PropertyFactory.symbolSortKey(Expression.coalesce(Expression.get("sort_key"), Expression.literal(10))),
                     PropertyFactory.textField(
                         Expression.switchCase(
                             Expression.has("icon_id_compact"), Expression.literal(""),
@@ -9451,10 +9472,10 @@ private fun ensureTyTransitNetwork(style: Style, on: Boolean) {
                 )
             }
             val label = SymbolLayer(TRANSIT_NETWORK_LABEL_LAYER, TRANSIT_NETWORK_SRC).apply {
-                setMinZoom(11.5f)
+                setMinZoom(11.0f)
                 setProperties(
                     PropertyFactory.symbolPlacement(Property.SYMBOL_PLACEMENT_LINE),
-                    PropertyFactory.symbolSpacing(250f),
+                    PropertyFactory.symbolSpacing(180f),
                     PropertyFactory.textField(Expression.coalesce(Expression.get("line_name"), Expression.literal(""))),
                     PropertyFactory.textFont(arrayOf("Noto Sans Bold")),
                     PropertyFactory.textSize(11.0f),
@@ -11724,6 +11745,7 @@ private fun applyData(
     svPose: DoubleArray? = null, // Street View pose [lat, lng, compassYawDeg]; null = viewer closed
     tyTransitLines: List<app.vela.core.data.transporteya.TransporteYaClient.TransitNetworkLine> = emptyList(),
     transitOn: Boolean = false,
+    trainEtaByStopId: Map<String, String> = emptyMap(),
 ) {
     // A GPX track ride (TrackRide): a route that ends at the loaded track is drawn with the solid
     // line, not the walk/bike dots, and the whole track stays drawn under it, after arrival too.
@@ -12178,27 +12200,51 @@ private fun applyData(
     }
 
     // Canonical GTFS stops (Transitous / Transporte YA). Feature index -> the VM's stop list for the tap handler.
-    if (transitStops != lastAppliedTransitStops) {
-        if (style.getImage(TRANSIT_STOP_IMG) == null) style.addImage(TRANSIT_STOP_IMG, transitStopBitmap())
+    val showBusPills = map.cameraPosition.zoom >= 14.8
+    if (style !== lastStyleForImages) {
+        lastStyleForImages = style
+        addedStyleImages.clear()
+    }
+    if (transitStops != lastAppliedTransitStops || trainEtaByStopId != lastAppliedTrainEtas || showBusPills != lastAppliedShowBusPills) {
+        if (addedStyleImages.add(TRANSIT_STOP_IMG) && style.getImage(TRANSIT_STOP_IMG) == null) {
+            style.addImage(TRANSIT_STOP_IMG, transitStopBitmap())
+        }
         val stopsFc = FeatureCollection.fromFeatures(
             transitStops.mapIndexed { i, st ->
-                val iconId = StationMarkerFactory.getIconId(st)
-                if (style.getImage(iconId) == null) {
-                    val bmp = StationMarkerFactory.getBitmap(context, st)
-                    style.addImage(iconId, bmp)
+                val isRailOrSubte = st.isTren || st.isSubte
+                val liveEta = if (isRailOrSubte) trainEtaByStopId[st.stopId] else null
+                val iconId = if (!isRailOrSubte && !showBusPills) {
+                    TRANSIT_STOP_IMG
+                } else {
+                    val id = StationMarkerFactory.getIconId(st, liveEta)
+                    if (id != TRANSIT_STOP_IMG && addedStyleImages.add(id)) {
+                        if (style.getImage(id) == null) {
+                            style.addImage(id, StationMarkerFactory.getBitmap(context, st, liveEta))
+                        }
+                    }
+                    id
+                }
+                val sortKey = when {
+                    st.isTren && st.isMajorHub -> 0
+                    st.isTren -> 1
+                    st.isSubte -> 2
+                    else -> 10
                 }
                 Feature.fromGeometry(Point.fromLngLat(st.lon, st.lat)).apply {
                     addNumberProperty(TRANSIT_STOP_INDEX_PROP, i)
+                    addNumberProperty("sort_key", sortKey)
                     addStringProperty("icon_id", iconId)
                     addStringProperty("icon_id_extended", iconId)
-                    addStringProperty("icon_id_compact", if (st.isSubte || st.isTren) iconId else TRANSIT_STOP_IMG)
+                    addStringProperty("icon_id_compact", if (isRailOrSubte) iconId else TRANSIT_STOP_IMG)
                     addStringProperty("name", st.name)
-                    addStringProperty("kind", stopKind(st.modes))
+                    addStringProperty("kind", if (st.isTren) "train" else if (st.isSubte) "metro" else stopKind(st.modes))
                 }
             },
         )
         style.getSourceAs<GeoJsonSource>(TRANSIT_STOPS_SRC)?.setGeoJson(stopsFc)
         lastAppliedTransitStops = transitStops
+        lastAppliedTrainEtas = trainEtaByStopId
+        lastAppliedShowBusPills = showBusPills
     }
 
     // Red de Subtes y Trenes (Transporte YA)
@@ -13155,20 +13201,20 @@ private fun updateLiveBusesInViewport(
 internal object StationMarkerFactory {
     private val cache = android.util.LruCache<String, Bitmap>(500)
 
-    fun getIconId(st: app.vela.core.data.transit.Transitous.MapStop): String {
+    fun getIconId(st: app.vela.core.data.transit.Transitous.MapStop, liveEta: String? = null): String {
         return when {
-            st.isSubte -> "subte_${st.lineas.firstOrNull() ?: "S"}_${st.name.hashCode()}_${st.isMajorHub}"
-            st.isTren -> "tren_${st.lineas.firstOrNull() ?: "T"}_${st.name.hashCode()}_${st.isMajorHub}"
+            st.isSubte -> "subte_${st.lineas.firstOrNull() ?: "S"}_${st.name.hashCode()}_${st.isMajorHub}_${liveEta?.hashCode() ?: 0}"
+            st.isTren -> "tren_${st.lineas.firstOrNull() ?: "T"}_${st.name.hashCode()}_${st.isMajorHub}_${liveEta?.hashCode() ?: 0}"
             st.lineas.isNotEmpty() -> "bus_pin_${st.lineas.take(4).joinToString("_")}_${st.lineas.size}"
             else -> TRANSIT_STOP_IMG
         }
     }
 
-    fun getBitmap(context: Context, st: app.vela.core.data.transit.Transitous.MapStop): Bitmap {
-        val id = getIconId(st)
+    fun getBitmap(context: Context, st: app.vela.core.data.transit.Transitous.MapStop, liveEta: String? = null): Bitmap {
+        val id = getIconId(st, liveEta)
         if (id == TRANSIT_STOP_IMG) return transitStopBitmap()
         cache.get(id)?.let { return it }
-        val bmp = createBitmap(context, st)
+        val bmp = createBitmap(context, st, liveEta)
         cache.put(id, bmp)
         return bmp
     }
@@ -13194,7 +13240,11 @@ internal object StationMarkerFactory {
         return (0.299 * r + 0.587 * g + 0.114 * b) > 180.0
     }
 
-    private fun createBitmap(context: Context, st: app.vela.core.data.transit.Transitous.MapStop): Bitmap {
+    private fun createBitmap(
+        context: Context,
+        st: app.vela.core.data.transit.Transitous.MapStop,
+        liveEta: String? = null,
+    ): Bitmap {
         val density = context.resources.displayMetrics.density
         val scale = density.coerceIn(1.5f, 3.5f)
 
@@ -13207,17 +13257,25 @@ internal object StationMarkerFactory {
                 0xFF00A8E1.toInt()
             }
             val isHub = st.isMajorHub
+            val etaText = liveEta?.trim()?.takeIf { it.isNotEmpty() }
 
             val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 this.color = 0xFF111827.toInt()
                 textSize = 11.5f * scale
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             }
+            val etaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = 0xFF15803D.toInt()
+                textSize = 9.5f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
             val textWidth = textPaint.measureText(stationName)
             val circleDiameter = 17f * scale
             val padX = 6f * scale
-            val h = 24f * scale
-            val w = padX + circleDiameter + padX * 0.8f + textWidth + padX * 1.5f
+            val h = if (etaText != null) 38f * scale else 24f * scale
+            val row1W = padX + circleDiameter + padX * 0.8f + textWidth + padX * 1.5f
+            val row2W = if (etaText != null) etaPaint.measureText(etaText) + padX * 2.0f else 0f
+            val w = maxOf(row1W, row2W)
             val stemH = 5f * scale
             val stemHalfW = 4.5f * scale
 
@@ -13231,7 +13289,7 @@ internal object StationMarkerFactory {
             val cx = totalW / 2f
             val tipY = bottom + stemH
 
-            val r = 12f * scale
+            val r = if (etaText != null) 10f * scale else 12f * scale
             val path = Path().apply {
                 moveTo(left + r, top)
                 lineTo(left + w - r, top)
@@ -13270,8 +13328,9 @@ internal object StationMarkerFactory {
             }
             c.drawPath(path, borderPaint)
 
+            val row1CenterY = if (etaText != null) top + 12f * scale else top + h / 2f
             val circleX = left + padX + circleDiameter / 2f
-            val circleY = top + h / 2f
+            val circleY = row1CenterY
             val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 this.color = color
                 style = Paint.Style.FILL
@@ -13288,33 +13347,60 @@ internal object StationMarkerFactory {
             c.drawText(letter, circleX, letterY, letterPaint)
 
             val textX = left + padX + circleDiameter + padX * 0.8f
-            val textY = top + h / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+            val textY = row1CenterY - (textPaint.descent() + textPaint.ascent()) / 2f
             c.drawText(stationName, textX, textY, textPaint)
+
+            if (etaText != null) {
+                val row2CenterY = top + 29f * scale
+                val etaY = row2CenterY - (etaPaint.descent() + etaPaint.ascent()) / 2f
+                c.drawText(etaText, left + padX * 0.9f, etaY, etaPaint)
+            }
 
             return bmp
         }
 
         if (st.isTren) {
             val stationName = st.name.trim()
+            val lineShort = st.lineas.firstOrNull()?.takeIf { it.isNotBlank() }
+                ?: st.lineName?.removePrefix("Línea ")?.trim()
+                ?: "Tren"
             val color = try {
                 Color.parseColor(st.lineColorHex ?: "#0072BC")
             } catch (_: Exception) {
                 0xFF0072BC.toInt()
             }
             val isHub = st.isMajorHub
+            val isLight = isLightColor(color)
+            val etaText = liveEta?.trim()?.takeIf { it.isNotEmpty() }
 
-            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                this.color = 0xFF111827.toInt()
-                textSize = 11.5f * scale
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            }
-            val textWidth = textPaint.measureText(stationName)
-            val iconW = 15f * scale
             val padX = 6f * scale
-            val h = 24f * scale
-            val w = padX + iconW + padX * 0.8f + textWidth + padX * 1.5f
             val stemH = 5f * scale
             val stemHalfW = 4.5f * scale
+
+            val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = if (isLight) 0xFF102033.toInt() else Color.WHITE
+                textSize = 10.0f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = 0xFF111827.toInt()
+                textSize = 11.2f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val etaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = 0xFF15803D.toInt()
+                textSize = 9.5f * scale
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+
+            val badgeW = badgeTextPaint.measureText(lineShort) + 10f * scale
+            val badgeH = 16f * scale
+            val nameW = textPaint.measureText(stationName)
+            val row1W = padX * 0.7f + badgeW + padX * 0.7f + nameW + padX * 1.2f
+            val row2W = if (etaText != null) etaPaint.measureText(etaText) + padX * 2.0f else 0f
+            val w = maxOf(row1W, row2W)
+            val h = if (etaText != null) 38f * scale else 24f * scale
 
             val totalW = (w + 8f * scale).toInt()
             val totalH = (h + stemH + 5f * scale).toInt()
@@ -13326,7 +13412,7 @@ internal object StationMarkerFactory {
             val cx = totalW / 2f
             val tipY = bottom + stemH
 
-            val r = 12f * scale
+            val r = if (etaText != null) 10f * scale else 12f * scale
             val path = Path().apply {
                 moveTo(left + r, top)
                 lineTo(left + w - r, top)
@@ -13342,41 +13428,34 @@ internal object StationMarkerFactory {
                 quadTo(left, top, left + r, top)
                 close()
             }
-
             val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                this.color = 0x2E000000
+                this.color = 0x33000000
                 style = Paint.Style.FILL
             }
-            c.save()
-            c.translate(0f, 1.5f * scale)
-            c.drawPath(path, shadow)
-            c.restore()
-
-            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                this.color = Color.WHITE
-                style = Paint.Style.FILL
-            }
-            c.drawPath(path, bgPaint)
-
-            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            c.save(); c.translate(0f, 1.5f * scale); c.drawPath(path, shadow); c.restore()
+            c.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = Color.WHITE; style = Paint.Style.FILL })
+            c.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 this.color = if (isHub) 0xFFF59E0B.toInt() else color
                 style = Paint.Style.STROKE
-                strokeWidth = if (isHub) 2.2f * scale else 1.2f * scale
-            }
-            c.drawPath(path, borderPaint)
+                strokeWidth = if (isHub) 2.2f * scale else 1.5f * scale
+            })
 
-            val trainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
-            val trainRect = RectF(left + padX, top + 5f * scale, left + padX + 13f * scale, top + 19f * scale)
-            c.drawRoundRect(trainRect, 2.5f * scale, 2.5f * scale, trainPaint)
-            val winPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = Color.WHITE }
-            c.drawRect(RectF(trainRect.left + 2f * scale, trainRect.top + 2f * scale, trainRect.right - 2f * scale, trainRect.top + 6.5f * scale), winPaint)
-            c.drawCircle(trainRect.left + 3.5f * scale, trainRect.bottom - 2.5f * scale, 1.2f * scale, winPaint)
-            c.drawCircle(trainRect.right - 3.5f * scale, trainRect.bottom - 2.5f * scale, 1.2f * scale, winPaint)
-
-            val textX = left + padX + iconW + padX * 0.8f
-            val textY = top + h / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+            val row1CenterY = if (etaText != null) top + 12f * scale else top + h / 2f
+            val bLeft = left + padX * 0.7f
+            val bTop = row1CenterY - badgeH / 2f
+            val badgeRect = RectF(bLeft, bTop, bLeft + badgeW, bTop + badgeH)
+            c.drawRoundRect(badgeRect, badgeH / 2f, badgeH / 2f, Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color; style = Paint.Style.FILL })
+            val bTextY = badgeRect.centerY() - (badgeTextPaint.descent() + badgeTextPaint.ascent()) / 2f
+            c.drawText(lineShort, badgeRect.centerX(), bTextY, badgeTextPaint)
+            val textX = badgeRect.right + padX * 0.7f
+            val textY = row1CenterY - (textPaint.descent() + textPaint.ascent()) / 2f
             c.drawText(stationName, textX, textY, textPaint)
 
+            if (etaText != null) {
+                val row2CenterY = top + 29f * scale
+                val etaY = row2CenterY - (etaPaint.descent() + etaPaint.ascent()) / 2f
+                c.drawText(etaText, left + padX * 0.9f, etaY, etaPaint)
+            }
             return bmp
         }
 
