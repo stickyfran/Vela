@@ -2763,7 +2763,10 @@ class MapViewModel @Inject constructor(
         stopBusesJob?.cancel()
         stopRoutesJob?.cancel()
         val cachedEntry = currentStopRichRoutes.firstOrNull { it.first.equals(clean, ignoreCase = true) }
-        val cachedColor = cachedEntry?.third ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(clean)
+        val cachedColor = cachedEntry?.third ?: (
+            if (stopLocation != null) app.vela.core.data.stm.MontevideoStmClient.lineColorForStop(linea, stopLocation.lat, stopLocation.lng)
+            else app.vela.core.data.transporteya.TransporteYaClient.getLineColor(clean)
+        )
         val cachedSentido = currentStopSentidoByLine[clean]
         val initialSegs = if (cachedEntry != null) {
             val targetSentido = when {
@@ -12934,7 +12937,11 @@ class MapViewModel @Inject constructor(
         val nextKey = if (ramalKey == null || current.selectedBusRamalKey == ramalKey) null else ramalKey
         val tracked = current.trackedBusLine?.takeIf { it != "*" }
         val color = current.busRouteColor
-            ?: tracked?.let { app.vela.core.data.transporteya.TransporteYaClient.getLineColor(it) }
+            ?: tracked?.let { t ->
+                val loc = current.selected?.location
+                if (loc != null) app.vela.core.data.stm.MontevideoStmClient.lineColorForStop(t, loc.lat, loc.lng)
+                else app.vela.core.data.transporteya.TransporteYaClient.getLineColor(t)
+            }
             ?: "#007AFF"
         val segs = if (nextKey != null) {
             current.busRamalOptions.firstOrNull { it.key == nextKey }
@@ -13067,7 +13074,7 @@ class MapViewModel @Inject constructor(
             .map { raw ->
                 val clean = app.vela.core.data.transporteya.TransporteYaClient.cleanLineQuery(raw)
                 val color = stop.lineColorHex
-                    ?: if (clean.isNotBlank()) app.vela.core.data.transporteya.TransporteYaClient.getLineColor(clean) else "#007AFF"
+                    ?: if (raw.isNotBlank()) app.vela.core.data.stm.MontevideoStmClient.lineColorForStop(raw, stop.lat, stop.lon) else "#007AFF"
                 app.vela.core.model.StopDepartureLine(
                     label = raw,
                     mode = stopMode,
@@ -13140,7 +13147,7 @@ class MapViewModel @Inject constructor(
                     }
                 }.getOrNull()
             } ?: return
-            val color = path.colorHex ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(primaryLine)
+            val color = path.colorHex ?: app.vela.core.data.stm.MontevideoStmClient.lineColorForStop(rawLines.first(), stop.lat, stop.lon)
             val resolvedSentido = app.vela.core.data.transporteya.TransporteYaClient.resolveStopSentidoForLine(
                 routePath = path,
                 stopLat = stop.lat,
