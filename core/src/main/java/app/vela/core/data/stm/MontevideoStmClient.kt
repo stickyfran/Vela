@@ -64,7 +64,7 @@ object MontevideoStmClient {
         }
     }
 
-    private fun getColorForLine(linea: String): String {
+    fun getColorForLine(linea: String): String {
         val clean = linea.trim().uppercase(Locale.ROOT)
         return when {
             clean.startsWith("D") -> "#E53935" // Diferencial
@@ -78,6 +78,12 @@ object MontevideoStmClient {
                 palette[(clean.hashCode() and 0x7FFFFFFF) % palette.size]
             }
         }
+    }
+
+    /** Color unificado de línea según región: STM Uruguay si está en cobertura UY, sino Transporte YA (AR). */
+    fun lineColorForStop(linea: String, lat: Double, lng: Double): String {
+        return if (isInCoverage(lat, lng)) getColorForLine(linea)
+        else TransporteYaClient.getLineColor(linea)
     }
 
     /** Decodifica una polilínea zlib + varints LEB128 ZigZag delta de (lat*1e6, lng*1e6). */

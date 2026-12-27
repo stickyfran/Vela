@@ -13192,10 +13192,11 @@ internal object StationMarkerFactory {
     private val cache = android.util.LruCache<String, Bitmap>(500)
 
     fun getIconId(st: app.vela.core.data.transit.Transitous.MapStop, liveEta: String? = null): String {
+        val regionTag = if (app.vela.core.data.stm.MontevideoStmClient.isInCoverage(st.lat, st.lon)) "uy_" else ""
         return when {
             st.isSubte -> "subte_${st.lineas.firstOrNull() ?: "S"}_${st.name.hashCode()}_${st.isMajorHub}_${liveEta?.hashCode() ?: 0}"
             st.isTren -> "tren_${st.lineas.firstOrNull() ?: "T"}_${st.name.hashCode()}_${st.isMajorHub}_${liveEta?.hashCode() ?: 0}"
-            st.lineas.isNotEmpty() -> "bus_pin_${st.lineas.take(4).joinToString("_")}_${st.lineas.size}"
+            st.lineas.isNotEmpty() -> "${regionTag}bus_pin_${st.lineas.take(4).joinToString("_")}_${st.lineas.size}"
             else -> TRANSIT_STOP_IMG
         }
     }
@@ -13489,7 +13490,7 @@ internal object StationMarkerFactory {
 
             val items = displayLines.map { raw ->
                 val p = parseLine(raw)
-                val cHex = app.vela.core.data.transporteya.TransporteYaClient.getLineColor(p.line)
+                val cHex = app.vela.core.data.stm.MontevideoStmClient.lineColorForStop(p.line, st.lat, st.lon)
                 val cInt = runCatching { Color.parseColor(cHex) }.getOrDefault(0xFF0079EF.toInt())
                 val isLight = isLightColor(cInt)
                 val lineTextW = linePaint.measureText(p.line)

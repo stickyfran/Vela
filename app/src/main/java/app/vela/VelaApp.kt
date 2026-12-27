@@ -156,17 +156,27 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         CoroutineScope(Dispatchers.IO).launch {
             runCatching {
                 val outFile = java.io.File(filesDir, "stm_uy.sqlite")
-                if (!outFile.exists() || outFile.length() == 0L) {
+                if (!outFile.exists() || outFile.length() < 1_000_000L) {
                     val tmpFile = java.io.File(filesDir, "stm_uy.sqlite.tmp")
-                    assets.open("stm_uy.sqlite.gz").use { raw ->
-                        java.util.zip.GZIPInputStream(raw).use { gz ->
-                            tmpFile.outputStream().use { out -> gz.copyTo(out) }
+                    try {
+                        // AAPT2 strips .gz when packaging assets, so stm_uy.sqlite.gz is stored as stm_uy.sqlite
+                        assets.open("stm_uy.sqlite").use { raw ->
+                            tmpFile.outputStream().use { out -> raw.copyTo(out) }
+                        }
+                    } catch (_: java.io.FileNotFoundException) {
+                        assets.open("stm_uy.sqlite.gz").use { raw ->
+                            java.util.zip.GZIPInputStream(raw).use { gz ->
+                                tmpFile.outputStream().use { out -> gz.copyTo(out) }
+                            }
                         }
                     }
                     if (outFile.exists()) outFile.delete()
                     tmpFile.renameTo(outFile)
                 }
                 app.vela.core.data.stm.MontevideoStmClient.dbFile = outFile
+                android.util.Log.i("VelaSTM", "STM DB ready: ${outFile.length()} bytes")
+            }.onFailure { e ->
+                android.util.Log.e("VelaSTM", "Failed to unpack STM DB", e)
             }
             app.vela.core.data.transporteya.TransporteYaClient.preloadStopsAsync(okhttp3.OkHttpClient())
         }

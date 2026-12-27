@@ -2,7 +2,18 @@
 
 <img src="docs/logo.svg" width="120" alt="Vela Maps logo">
 
-# Vela Maps
+# Vela + AMBA + MONTEVIDEO
+
+**Fork de Vela Maps con transporte público en tiempo real para AMBA (Argentina) y Montevideo (Uruguay).**
+
+> **Qué incluye este fork:**
+> - **AMBA (Argentina):** colectivos en vivo, paradas con filtro de sentido y ramales oficiales (`21F`, `21NT`, `21VL`, etc.), 19 ramales de trenes con trazas reales de OpenStreetMap y arribos en vivo (SOFSE), y arribos en tiempo real de Subte (A/B/C/D/E/H).
+> - **Montevideo (Uruguay):** base offline STM (`10.234` paradas urbanas y suburbanas, `1.889` variantes/ramales con polilíneas reales), colores unificados y ómnibus en tiempo real vía STM online.
+
+[![Último release](https://img.shields.io/github/v/release/stickyfran/Vela?label=release&color=149387)](https://github.com/stickyfran/Vela/releases/latest)
+[![License: GPL v3](https://img.shields.io/github/license/stickyfran/Vela?color=blue)](LICENSE)
+
+---
 
 **The best of OpenStreetMap and Google Maps, in one app.**
 
