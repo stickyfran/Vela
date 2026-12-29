@@ -1,0 +1,402 @@
+{
+  "generatedAt": "2026-12-29T22:35:36Z",
+  "source": "https://api.transitous.org",
+  "regions": [
+    {
+      "id": "buenos-aires-amba",
+      "name": "Buenos Aires / AMBA",
+      "country": "AR",
+      "bbox": [
+        -34.72,
+        -58.58,
+        -34.52,
+        -58.32
+      ],
+      "dataStatus": "ready_with_token",
+      "sources": [
+        {
+          "kind": "gtfs_and_rt_api",
+          "url": "https://data.buenosaires.gob.ar/dataset/api-transporte-publico",
+          "notes": "Colectivos + Subte (requiere token gratuito)"
+        },
+        {
+          "kind": "subway_gtfs",
+          "url": "https://mobilitydatabase.org/feeds/gtfs/mdb-6"
+        },
+        {
+          "kind": "rail_gtfs",
+          "url": "https://mobilitydatabase.org/feeds/gtfs/mdb-647"
+        }
+      ],
+      "stopsFound": 0,
+      "gridCellsWithStops": "0/4",
+      "sampledStops": 0,
+      "stopsWithDepartures": 0.0,
+      "realtimeRatio": 0.0,
+      "hasRealtime": false,
+      "modes": [],
+      "planSuccessRate": 0.0,
+      "p50LatencyMs": 374,
+      "p95LatencyMs": 387,
+      "policy": "webview_only",
+      "planDetails": [
+        {
+          "route": "Obelisco -> Palermo",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 371
+        },
+        {
+          "route": "Retiro -> Constitucion",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 387
+        },
+        {
+          "route": "Belgrano -> Puerto Madero",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 373
+        },
+        {
+          "route": "Caballito -> Aeroparque",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 373
+        },
+        {
+          "route": "Once -> San Telmo",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 375
+        },
+        {
+          "route": "Liniers -> Plaza de Mayo",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 374
+        }
+      ],
+      "errors": []
+    },
+    {
+      "id": "montevideo",
+      "name": "Montevideo",
+      "country": "UY",
+      "bbox": [
+        -34.93,
+        -56.28,
+        -34.8,
+        -56.05
+      ],
+      "dataStatus": "open_data_available",
+      "sources": [
+        {
+          "kind": "stm_open_data",
+          "url": "https://catalogodatos.gub.uy/group/transporte?page=2",
+          "notes": "Lineas y recorridos STM actualizados (sep 2026)"
+        }
+      ],
+      "stopsFound": 587,
+      "gridCellsWithStops": "4/4",
+      "sampledStops": 8,
+      "stopsWithDepartures": 0.0,
+      "realtimeRatio": 0.0,
+      "hasRealtime": false,
+      "modes": [],
+      "planSuccessRate": 0.0,
+      "p50LatencyMs": 376,
+      "p95LatencyMs": 400,
+      "policy": "webview_only",
+      "planDetails": [
+        {
+          "route": "Plaza Independencia -> Pocitos",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 376
+        },
+        {
+          "route": "Tres Cruces -> Ciudad Vieja",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 400
+        },
+        {
+          "route": "Carrasco -> Centro",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 380
+        },
+        {
+          "route": "Prado -> Punta Carretas",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 376
+        },
+        {
+          "route": "Aeropuerto Carrasco -> Tres Cruces",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 373
+        }
+      ],
+      "errors": []
+    },
+    {
+      "id": "mar-del-plata",
+      "name": "Mar del Plata",
+      "country": "AR",
+      "bbox": [
+        -38.07,
+        -57.62,
+        -37.94,
+        -57.51
+      ],
+      "dataStatus": "needs_conversion",
+      "sources": [
+        {
+          "kind": "stops_geojson",
+          "url": "https://datos.mardelplata.gob.ar/?q=dataset/paradas-de-colectivo",
+          "lastUpdated": "2019-04-26"
+        },
+        {
+          "kind": "routes_geojson",
+          "url": "https://datos.mardelplata.gob.ar/?q=dataset/recorridos-de-colectivos",
+          "lastUpdated": "2019-03-01"
+        },
+        {
+          "kind": "rail_gtfs",
+          "url": "https://mobilitydatabase.org/feeds/gtfs/mdb-647"
+        }
+      ],
+      "stopsFound": 0,
+      "gridCellsWithStops": "0/4",
+      "sampledStops": 0,
+      "stopsWithDepartures": 0.0,
+      "realtimeRatio": 0.0,
+      "hasRealtime": false,
+      "modes": [],
+      "planSuccessRate": 0.0,
+      "p50LatencyMs": 383,
+      "p95LatencyMs": 535,
+      "policy": "webview_only",
+      "planDetails": [
+        {
+          "route": "Casino -> Puerto",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 380
+        },
+        {
+          "route": "Terminal Ferroautomotora -> Playa Grande",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 385
+        },
+        {
+          "route": "Constitucion -> Centro",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 379
+        },
+        {
+          "route": "Universidad -> Mogotes",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 535
+        }
+      ],
+      "errors": []
+    },
+    {
+      "id": "cordoba",
+      "name": "Cordoba",
+      "country": "AR",
+      "bbox": [
+        -31.47,
+        -64.26,
+        -31.35,
+        -64.12
+      ],
+      "dataStatus": "stale",
+      "sources": [
+        {
+          "kind": "gtfs_static_stale",
+          "url": "https://gobiernoabierto.cordoba.gob.ar/data/datos-abiertos/categoria/transporte-urbano/gtfs-de-la-ciudada-de-cordoba/3319",
+          "lastUpdated": "2023-03-16"
+        }
+      ],
+      "stopsFound": 0,
+      "gridCellsWithStops": "0/4",
+      "sampledStops": 0,
+      "stopsWithDepartures": 0.0,
+      "realtimeRatio": 0.0,
+      "hasRealtime": false,
+      "modes": [],
+      "planSuccessRate": 0.0,
+      "p50LatencyMs": 387,
+      "p95LatencyMs": 658,
+      "policy": "webview_only",
+      "planDetails": [
+        {
+          "route": "Plaza San Martin -> Ciudad Universitaria",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 378
+        },
+        {
+          "route": "Terminal -> Cerro de las Rosas",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 396
+        },
+        {
+          "route": "Nueva Cordoba -> Alta Cordoba",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 658
+        },
+        {
+          "route": "Patio Olmos -> Arguello",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 369
+        }
+      ],
+      "errors": []
+    },
+    {
+      "id": "rosario",
+      "name": "Rosario",
+      "country": "AR",
+      "bbox": [
+        -33.01,
+        -60.73,
+        -32.89,
+        -60.6
+      ],
+      "dataStatus": "missing",
+      "sources": [
+        {
+          "kind": "web_planner",
+          "url": "http://infomapa.rosario.gov.ar/emapa/mapa.htm?inicio=dialog_como_llego"
+        }
+      ],
+      "stopsFound": 0,
+      "gridCellsWithStops": "0/4",
+      "sampledStops": 0,
+      "stopsWithDepartures": 0.0,
+      "realtimeRatio": 0.0,
+      "hasRealtime": false,
+      "modes": [],
+      "planSuccessRate": 0.0,
+      "p50LatencyMs": 2069,
+      "p95LatencyMs": 2759,
+      "policy": "webview_only",
+      "planDetails": [
+        {
+          "route": "Monumento -> Terminal",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 969
+        },
+        {
+          "route": "Pellegrini y Oroño -> La Florida",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 1391
+        },
+        {
+          "route": "Centro -> Fisherton",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 2759
+        },
+        {
+          "route": "Pichincha -> Ciudad Universitaria",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 2747
+        }
+      ],
+      "errors": []
+    },
+    {
+      "id": "bahia-blanca",
+      "name": "Bahia Blanca",
+      "country": "AR",
+      "bbox": [
+        -38.76,
+        -62.32,
+        -38.67,
+        -62.22
+      ],
+      "dataStatus": "needs_conversion",
+      "sources": [
+        {
+          "kind": "routes_csv",
+          "url": "https://datos.bahia.gob.ar/dataset?organization=movilidad-urbana-transporte",
+          "lastUpdated": "2024-07-24"
+        }
+      ],
+      "stopsFound": 0,
+      "gridCellsWithStops": "0/4",
+      "sampledStops": 0,
+      "stopsWithDepartures": 0.0,
+      "realtimeRatio": 0.0,
+      "hasRealtime": false,
+      "modes": [],
+      "planSuccessRate": 0.0,
+      "p50LatencyMs": 2700,
+      "p95LatencyMs": 2751,
+      "policy": "webview_only",
+      "planDetails": [
+        {
+          "route": "Plaza Rivadavia -> UNS Alem",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 369
+        },
+        {
+          "route": "Terminal -> Villa Mitre",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 2700
+        },
+        {
+          "route": "Centro -> Ingeniero White",
+          "ok": false,
+          "itinerariesTotal": 0,
+          "itinerariesTransit": 0,
+          "latencyMs": 2751
+        }
+      ],
+      "errors": []
+    }
+  ]
+}
