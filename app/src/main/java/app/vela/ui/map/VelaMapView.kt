@@ -1040,7 +1040,7 @@ fun VelaMapView(
     busRouteColor: String? = null,
     busRouteSegmentColors: List<String> = emptyList(),
     expectedBusTrace: List<LatLng> = emptyList(),
-    onBusTap: (String) -> Unit = {},
+    onBusTap: (linea: String, ramal: String?, interno: String?, speedKmh: Float, ageSec: Long?) -> Unit = { _, _, _, _, _ -> },
     transitStops: List<app.vela.core.data.transit.Transitous.MapStop> = emptyList(), // canonical GTFS stops at street zoom
     bikeStations: List<app.vela.core.data.transit.Transitous.BikeStation> = emptyList(), // bike-share stations, empty while the layer is off
     onBikeStationTap: (app.vela.core.data.transit.Transitous.BikeStation) -> Unit = {},
@@ -2988,36 +2988,54 @@ fun VelaMapView(
             lastUploadedStationEta.clear()
         }
         val existingIds = addedStyleImages.toSet()
-        val (newImages, busesFc) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+        val simplifyBadges = liveBuses.size > 40
+        val nowSec = System.currentTimeMillis() / 1000L
+        val (newImages, busesFc, usedBadgeIds) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             val images = HashMap<String, Bitmap>()
+            val used = HashSet<String>()
             val features = liveBuses.mapNotNull { b ->
                 if (b.latitude == 0.0 && b.longitude == 0.0) return@mapNotNull null
                 val line = b.displayLine.ifBlank { "?" }
-                val ramal = b.displayRamal
+                val ramal = if (simplifyBadges) null else b.displayRamal
                 val color = b.color?.takeIf { it.isNotBlank() } ?: app.vela.core.data.transporteya.TransporteYaClient.getLineColor(line)
                 val bearing = (b.bearing + 180f) % 360f
                 val arrowIconId = "ty_arrow_$color"
                 val badgeIconId = "ty_badge_${line}_${ramal.orEmpty()}_$color"
+                used.add(arrowIconId)
+                used.add(badgeIconId)
                 if (arrowIconId !in existingIds && arrowIconId !in images) {
                     images[arrowIconId] = BusMarkerFactory.getArrow(context, color)
                 }
                 if (badgeIconId !in existingIds && badgeIconId !in images) {
                     images[badgeIconId] = BusMarkerFactory.getBadge(context, line, ramal, color)
                 }
+                val ageSec = app.vela.core.data.transporteya.TransporteYaClient.vehicleAgeSec(b, nowSec)
+                val stale = ageSec != null && ageSec > 180L
                 Feature.fromGeometry(Point.fromLngLat(b.longitude, b.latitude)).apply {
                     addStringProperty("arrow_icon_id", arrowIconId)
                     addStringProperty("badge_icon_id", badgeIconId)
                     addStringProperty("linea", line)
-                    addStringProperty("ramal", ramal ?: "")
+                    addStringProperty("ramal", b.displayRamal ?: "")
                     addStringProperty("interno", b.displayInterno ?: "")
                     addNumberProperty("bearing", bearing)
                     addNumberProperty("speed", b.speed)
+                    addNumberProperty("age_sec", ageSec ?: -1L)
+                    addBooleanProperty("stale", stale)
                     addStringProperty("id", b.id)
                 }
             }
-            images to FeatureCollection.fromFeatures(features)
+            Triple(images, FeatureCollection.fromFeatures(features), used)
         }
         if (styleRef !== style || !style.isFullyLoaded) return@LaunchedEffect
+        if (addedStyleImages.size > 400) {
+            val staleKeys = addedStyleImages.filter { it.startsWith("ty_badge_") && it !in usedBadgeIds }
+            if (staleKeys.isNotEmpty()) {
+                for (k in staleKeys) {
+                    runCatching { style.removeImage(k) }
+                    addedStyleImages.remove(k)
+                }
+            }
+        }
         uploadImagesChunked(style, newImages)
         if (styleRef !== style || !style.isFullyLoaded) return@LaunchedEffect
         style.getSourceAs<GeoJsonSource>(LIVE_BUSES_SRC)?.setGeoJson(busesFc)
@@ -4970,13 +4988,12 @@ fun VelaMapView(
                         .firstOrNull { it.hasProperty("linea") || it.hasProperty("label") }
                     if (busHit != null) {
                         val linea = if (busHit.hasProperty("linea")) busHit.getStringProperty("linea") else busHit.getStringProperty("label")
-                        val ramal = if (busHit.hasProperty("ramal") && !busHit.getStringProperty("ramal").isNullOrBlank()) " · Ramal ${busHit.getStringProperty("ramal")}" else ""
-                        val interno = if (busHit.hasProperty("interno") && !busHit.getStringProperty("interno").isNullOrBlank()) " · Int ${busHit.getStringProperty("interno")}" else ""
+                        val ramal = if (busHit.hasProperty("ramal")) busHit.getStringProperty("ramal")?.takeIf { it.isNotBlank() } else null
+                        val interno = if (busHit.hasProperty("interno")) busHit.getStringProperty("interno")?.takeIf { it.isNotBlank() } else null
                         val speed = if (busHit.hasProperty("speed")) busHit.getNumberProperty("speed")?.toFloat() ?: 0f else 0f
-                        val speedTxt = if (speed > 1f) " · ${speed.toInt()} km/h" else ""
-                        val msg = "Colectivo Línea $linea$ramal$interno$speedTxt"
-                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
-                        busTap.value(linea)
+                        val ageRaw = if (busHit.hasProperty("age_sec")) busHit.getNumberProperty("age_sec")?.toLong() ?: -1L else -1L
+                        val ageSec = if (ageRaw >= 0L) ageRaw else null
+                        busTap.value(linea, ramal, interno, speed, ageSec)
                         return@handleTap true
                     }
                     if (gtfsStop != null) {
@@ -7753,6 +7770,9 @@ PropertyFactory.iconPadding(2f),
                     PropertyFactory.iconAnchor(Property.ICON_ANCHOR_CENTER),
                     PropertyFactory.iconRotate(Expression.get("bearing")),
                     PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+                    PropertyFactory.iconOpacity(
+                        Expression.switchCase(Expression.get("stale"), Expression.literal(0.45f), Expression.literal(1.0f))
+                    ),
                     PropertyFactory.iconAllowOverlap(true),
                     PropertyFactory.iconIgnorePlacement(true),
                 )
@@ -7766,6 +7786,9 @@ PropertyFactory.iconPadding(2f),
                     PropertyFactory.iconImage(Expression.get("badge_icon_id")),
                     PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
                     PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT),
+                    PropertyFactory.iconOpacity(
+                        Expression.switchCase(Expression.get("stale"), Expression.literal(0.45f), Expression.literal(1.0f))
+                    ),
                     PropertyFactory.iconAllowOverlap(true),
                     PropertyFactory.iconIgnorePlacement(true),
                 )

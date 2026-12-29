@@ -520,7 +520,7 @@ object TransporteYaClient {
             .map { it.second }
     }
 
-    private fun bearingDeg(a: LatLng, b: LatLng): Float {
+    fun bearingDeg(a: LatLng, b: LatLng): Float {
         val lat1 = Math.toRadians(a.lat)
         val lat2 = Math.toRadians(b.lat)
         val dLon = Math.toRadians(b.lng - a.lng)
@@ -529,9 +529,45 @@ object TransporteYaClient {
         return ((Math.toDegrees(atan2(y, x)) + 360.0) % 360.0).toFloat()
     }
 
-    private fun angleDiffDeg(a: Float, b: Float): Float {
+    fun angleDiffDeg(a: Float, b: Float): Float {
         val diff = ((a - b + 540f) % 360f) - 180f
         return abs(diff)
+    }
+
+    /** Devuelve true si el reporte GPS del colectivo tiene más de [staleSec] segundos. */
+    fun isVehicleStale(
+        v: VehiclePosition,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        staleSec: Long = 180L
+    ): Boolean {
+        val age = vehicleAgeSec(v, nowEpochSec) ?: return false
+        return age > staleSec
+    }
+
+    /** Edad del reporte GPS en segundos (soporta timestamps en segundos o milisegundos). */
+    fun vehicleAgeSec(
+        v: VehiclePosition,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+    ): Long? {
+        val raw = v.timestamp
+        if (raw <= 0L) return null
+        val tsSec = if (raw > 10_000_000_000L) raw / 1000L else raw
+        return (nowEpochSec - tsSec).coerceAtLeast(0L)
+    }
+
+    /**
+     * Devuelve true si el colectivo se está acercando a [stopLocation] según su rumbo actual.
+     * Si el colectivo está detenido o no reporta rumbo válido, no se descarta.
+     */
+    fun isVehicleApproachingStop(
+        v: VehiclePosition,
+        stopLocation: LatLng,
+        maxAngleDeg: Float = 100f
+    ): Boolean {
+        val b = v.bearing
+        if (v.speed < 3f || b == 0f) return true
+        val toStop = bearingDeg(LatLng(v.latitude, v.longitude), stopLocation)
+        return angleDiffDeg(b, toStop) <= maxAngleDeg
     }
 
     /**

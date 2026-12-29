@@ -58,6 +58,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.runtime.collectAsState
+import kotlinx.coroutines.flow.first
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -1545,10 +1546,20 @@ fun MapScreen(
                             busCount = state.liveBuses.size,
                             lastUpdatedEpochMs = state.liveTransitLastUpdatedEpochMs,
                             isRefreshing = state.isRefreshingTransit,
+                            zoomTooLow = state.liveTransitZoomTooLow,
                             darkTheme = darkTheme,
                             onRefresh = vm::refreshLiveTransit,
                             onClose = vm::clearTrackedBusLine,
                             modifier = Modifier.padding(top = 8.dp, end = 56.dp)
+                        )
+                    }
+                    state.tappedBusInfo?.takeIf { !searchOpen && !state.navigating }?.let { info ->
+                        TappedBusPill(
+                            info = info,
+                            darkTheme = darkTheme,
+                            onFollow = vm::followTappedBus,
+                            onClose = vm::clearTappedBusInfo,
+                            modifier = Modifier.padding(top = 6.dp, end = 56.dp)
                         )
                     }
                 }
@@ -2417,7 +2428,7 @@ fun MapScreen(
         app.vela.ui.SheetTransition(
             targetState = state.takeIf { it.routeDetail != null || it.routeDetailLoading },
             contentKey = { it != null },
-            animateContent = { it != null },
+            animateContent = { false },
             onBack = if (state.routeDetail != null || state.routeDetailLoading) vm::closeRouteDetail else null,
         ) { snapshot ->
             if (snapshot != null) app.vela.ui.place.RouteDetailSheet(
@@ -4736,6 +4747,7 @@ private fun LiveTransitPill(
     busCount: Int,
     lastUpdatedEpochMs: Long,
     isRefreshing: Boolean,
+    zoomTooLow: Boolean = false,
     darkTheme: Boolean,
     onRefresh: () -> Unit,
     onClose: () -> Unit,
@@ -4744,12 +4756,13 @@ private fun LiveTransitPill(
     var nowSec by remember { mutableStateOf(System.currentTimeMillis() / 1000) }
     LaunchedEffect(Unit) {
         while (true) {
-            kotlinx.coroutines.delay(1000)
+            app.vela.ui.AppVisibility.foreground.first { it }
+            kotlinx.coroutines.delay(5000)
             nowSec = System.currentTimeMillis() / 1000
         }
     }
     val elapsedSec = if (lastUpdatedEpochMs > 0) ((nowSec - lastUpdatedEpochMs / 1000).coerceAtLeast(0)) else 0
-    val timeText = if (lastUpdatedEpochMs <= 0 || elapsedSec < 3) "Ahora" else "${elapsedSec}s"
+    val timeText = if (lastUpdatedEpochMs <= 0 || elapsedSec < 5) "Ahora" else "hace ${elapsedSec}s"
 
     Surface(
         color = SheetPalette.bg(darkTheme).copy(alpha = 0.95f),
@@ -4766,28 +4779,32 @@ private fun LiveTransitPill(
             Box(
                 modifier = Modifier
                     .size(8.dp)
-                    .background(Color(0xFF00C853), CircleShape),
+                    .background(if (zoomTooLow) Color(0xFFFFA000) else Color(0xFF00C853), CircleShape),
             )
             val title = when {
-                trackedLine == "*" -> "En vivo ($busCount)"
-                trackedLine != null -> "Línea $trackedLine ($busCount)"
-                else -> "Colectivos ($busCount)"
+                zoomTooLow -> "Acercá el mapa para ver colectivos en vivo"
+                trackedLine == "*" -> "En vivo ($busCount) · $timeText"
+                trackedLine != null -> "Línea $trackedLine ($busCount) · $timeText"
+                else -> "Colectivos ($busCount) · $timeText"
             }
             Text(
-                text = "$title · $timeText",
+                text = title,
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium),
                 color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
             )
-            IconButton(
-                onClick = onRefresh,
-                modifier = Modifier.size(24.dp),
-            ) {
-                Icon(
-                    Sym.Refresh,
-                    contentDescription = "Actualizar",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(16.dp),
-                )
+            if (!zoomTooLow) {
+                IconButton(
+                    onClick = onRefresh,
+                    modifier = Modifier.size(24.dp),
+                ) {
+                    Icon(
+                        Sym.Refresh,
+                        contentDescription = "Actualizar",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
             IconButton(
                 onClick = onClose,
@@ -4798,6 +4815,69 @@ private fun LiveTransitPill(
                     contentDescription = "Cerrar",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TappedBusPill(
+    info: TappedBusInfo,
+    darkTheme: Boolean,
+    onFollow: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val parts = buildList {
+        add("Línea ${info.line}")
+        info.ramal?.let { add(it) }
+        info.interno?.let { add("Int $it") }
+        if (info.speedKmh > 1f) add("${info.speedKmh.toInt()} km/h")
+        info.ageSec?.let { age ->
+            if (age >= 60L) add("hace ${age / 60}m")
+        }
+    }
+    Surface(
+        color = SheetPalette.bg(darkTheme).copy(alpha = 0.96f),
+        shape = RoundedCornerShape(16.dp),
+        shadowElevation = 4.dp,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = parts.joinToString(" · "),
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Surface(
+                onClick = onFollow,
+                color = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                shape = CircleShape,
+            ) {
+                Text(
+                    text = "Seguir",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(22.dp),
+            ) {
+                Icon(
+                    Sym.Close,
+                    contentDescription = "Cerrar",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }

@@ -29,7 +29,7 @@ import java.util.zip.Inflater
  */
 object MontevideoStmClient {
     private const val LIVE_FEED_URL = "https://feed.montevideobus.app/v1/stm-online"
-    private const val LIVE_CACHE_TTL_MS = 8_000L
+    private const val LIVE_CACHE_TTL_MS = 12_000L
 
     @Volatile
     var dbFile: File? = null
