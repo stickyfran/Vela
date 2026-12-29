@@ -2588,8 +2588,15 @@ class MapViewModel @Inject constructor(
                 val vp = viewport
                 val vehicles = withContext(Dispatchers.IO) {
                     if (vp != null && vp[4] >= 12.5) {
+                        val padLat = vp[2] - vp[0]
+                        val padLng = vp[3] - vp[1]
                         app.vela.core.data.transporteya.TransporteYaClient.getLiveBusesInViewport(
-                            http, north = vp[2], south = vp[0], east = vp[3], west = vp[1], zoom = vp[4]
+                            http,
+                            north = vp[2] + padLat,
+                            south = vp[0] - padLat,
+                            east = vp[3] + padLng,
+                            west = vp[1] - padLng,
+                            zoom = vp[4]
                         ).ifEmpty {
                             app.vela.core.data.transporteya.TransporteYaClient.getAllLiveBuses(http)
                         }
@@ -12871,9 +12878,10 @@ class MapViewModel @Inject constructor(
                     )
                 }
                 val (railStops, rawBusStops) = deduped.partition { it.isTren || it.isSubte }
-                val busStops = if (zoom < 15.0 && rawBusStops.size > 180) {
+                val maxBusStops = if (zoom < 15.0) 140 else 220
+                val busStops = if (rawBusStops.size > maxBusStops) {
                     val centerPt = LatLng(cLat, cLng)
-                    rawBusStops.sortedBy { centerPt.distanceTo(LatLng(it.lat, it.lon)) }.take(180)
+                    rawBusStops.sortedBy { centerPt.distanceTo(LatLng(it.lat, it.lon)) }.take(maxBusStops)
                 } else rawBusStops
                 railStops + app.vela.core.data.transit.Transitous.stopIcons(busStops)
             }

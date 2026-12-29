@@ -587,14 +587,9 @@ private var navTurnHiddenControl: LatLng? = null
 private var lastFlockControls: List<app.vela.core.data.TrafficControl>? = null
 private var lastAppliedFlock: List<app.vela.core.data.AlprCamera>? = null
 private var lastAppliedSpeedCams: List<app.vela.core.data.SpeedCamera>? = null
-private var lastAppliedTransitLines: List<app.vela.core.data.transporteya.TransporteYaClient.TransitNetworkLine>? = null
 private var lastStyleForImages: Style? = null
 private val addedStyleImages = mutableSetOf<String>()
 private val lastUploadedStationEta = mutableMapOf<String, String?>()
-private var lastAppliedTransitOn: Boolean? = null
-private var lastAppliedBusRouteSegments: List<List<LatLng>>? = null
-private var lastAppliedBusRouteColor: String? = null
-private var lastAppliedBusRouteSegmentColors: List<String>? = null
 private var lastAppliedExpectedBusTrace: List<LatLng>? = null
 
 /** One saved place drawn on the browse map (issue #171): its list's icon key + color. */
@@ -1155,6 +1150,7 @@ fun VelaMapView(
     val ambientTap = rememberUpdatedState(onAmbientTap)
     val transitStopTap = rememberUpdatedState(onTransitStopTap)
     val transitStopsNow = rememberUpdatedState(transitStops)
+    val trainEtasNow = rememberUpdatedState(trainEtaByStopId)
     val showBusPills = remember { mutableStateOf(false) }
     val bikeStationTap = rememberUpdatedState(onBikeStationTap)
     val bikeStationsNow = rememberUpdatedState(bikeStations)
@@ -2846,20 +2842,48 @@ fun VelaMapView(
         runCatching { ensureTransitLines(style, baseLines, transitMetro, transitTrains, darkTheme) }
         runCatching { ensureTransit(style, transitOn, accentMetro && showBaseAccent, accentTrains && showBaseAccent) }
         if (transitOn && tyTransitLines.isNotEmpty()) {
-            val features = tyTransitLines.filter { it.points.size >= 2 }.map { line ->
-                Feature.fromGeometry(LineString.fromLngLats(line.points.map { Point.fromLngLat(it.lng, it.lat) })).apply {
-                    addStringProperty("color", line.colorHex)
-                    addStringProperty("line_name", line.name)
+            val fc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val features = tyTransitLines.filter { it.points.size >= 2 }.map { line ->
+                    Feature.fromGeometry(LineString.fromLngLats(line.points.map { Point.fromLngLat(it.lng, it.lat) })).apply {
+                        addStringProperty("color", line.colorHex)
+                        addStringProperty("line_name", line.name)
+                    }
                 }
+                FeatureCollection.fromFeatures(features)
             }
+            if (styleRef === style && style.isFullyLoaded) {
+                runCatching { style.getSourceAs<GeoJsonSource>(TRANSIT_NETWORK_SRC)?.setGeoJson(fc) }
+            }
+        } else if (!transitOn) {
             runCatching {
-                style.getSourceAs<GeoJsonSource>(TRANSIT_NETWORK_SRC)?.setGeoJson(FeatureCollection.fromFeatures(features))
-                lastAppliedTransitLines = tyTransitLines
-                lastAppliedTransitOn = transitOn
+                style.getSourceAs<GeoJsonSource>(TRANSIT_NETWORK_SRC)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
             }
         }
     }
-    LaunchedEffect(transitStops, trainEtaByStopId, showBusPills.value, styleRef) {
+    LaunchedEffect(busRouteSegments, busRouteColor, busRouteSegmentColors, styleRef) {
+        val style = styleRef ?: return@LaunchedEffect
+        if (!style.isFullyLoaded) return@LaunchedEffect
+        val fc = if (busRouteSegments.isEmpty()) {
+            FeatureCollection.fromFeatures(emptyList())
+        } else {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val features = busRouteSegments.mapIndexedNotNull { idx, seg ->
+                    if (seg.size < 2) null
+                    else Feature.fromGeometry(LineString.fromLngLats(seg.map { Point.fromLngLat(it.lng, it.lat) })).apply {
+                        val segColor = busRouteSegmentColors.getOrNull(idx)?.takeIf { it.isNotBlank() }
+                            ?: busRouteColor
+                            ?: "#007AFF"
+                        addStringProperty("color", segColor)
+                    }
+                }
+                FeatureCollection.fromFeatures(features)
+            }
+        }
+        if (styleRef === style && style.isFullyLoaded) {
+            runCatching { style.getSourceAs<GeoJsonSource>(BUS_ROUTE_SRC)?.setGeoJson(fc) }
+        }
+    }
+    LaunchedEffect(transitStops, showBusPills.value, styleRef) {
         val style = styleRef ?: return@LaunchedEffect
         if (!style.isFullyLoaded) return@LaunchedEffect
         if (style !== lastStyleForImages) {
@@ -2869,6 +2893,7 @@ fun VelaMapView(
         }
         val existingIds = addedStyleImages.toSet()
         val existingEtas = lastUploadedStationEta.toMap()
+        val etasSnapshot = trainEtasNow.value
         val pillsOn = showBusPills.value
         val (newImages, updatedEtas, stopsFc) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             val images = HashMap<String, Bitmap>()
@@ -2878,7 +2903,7 @@ fun VelaMapView(
             }
             val features = transitStops.mapIndexed { i, st ->
                 val isRailOrSubte = st.isTren || st.isSubte
-                val liveEta = if (isRailOrSubte) trainEtaByStopId[st.stopId] else null
+                val liveEta = if (isRailOrSubte) etasSnapshot[st.stopId] else null
                 val iconId = if (!isRailOrSubte && !pillsOn) {
                     TRANSIT_STOP_IMG
                 } else {
@@ -2911,14 +2936,44 @@ fun VelaMapView(
             Triple(images, etaUpdates, FeatureCollection.fromFeatures(features))
         }
         if (styleRef !== style || !style.isFullyLoaded) return@LaunchedEffect
-        if (newImages.isNotEmpty()) {
-            style.addImages(newImages)
-            addedStyleImages.addAll(newImages.keys)
-        }
+        uploadImagesChunked(style, newImages)
+        if (styleRef !== style || !style.isFullyLoaded) return@LaunchedEffect
         if (updatedEtas.isNotEmpty()) {
             lastUploadedStationEta.putAll(updatedEtas)
         }
         style.getSourceAs<GeoJsonSource>(TRANSIT_STOPS_SRC)?.setGeoJson(stopsFc)
+    }
+    LaunchedEffect(trainEtaByStopId, styleRef) {
+        val style = styleRef ?: return@LaunchedEffect
+        if (!style.isFullyLoaded || trainEtaByStopId.isEmpty()) return@LaunchedEffect
+        if (style !== lastStyleForImages) {
+            lastStyleForImages = style
+            addedStyleImages.clear()
+            lastUploadedStationEta.clear()
+        }
+        val stopsSnapshot = transitStopsNow.value
+        if (stopsSnapshot.isEmpty()) return@LaunchedEffect
+        val existingEtas = lastUploadedStationEta.toMap()
+        val (updatedImages, etaUpdates) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val images = HashMap<String, Bitmap>()
+            val etas = HashMap<String, String?>()
+            for (st in stopsSnapshot) {
+                if (!st.isTren && !st.isSubte) continue
+                val liveEta = trainEtaByStopId[st.stopId] ?: continue
+                val id = StationMarkerFactory.getIconId(st)
+                if (id == TRANSIT_STOP_IMG || id in images) continue
+                if (existingEtas[id] != liveEta) {
+                    images[id] = StationMarkerFactory.getBitmap(context, st, liveEta)
+                    etas[id] = liveEta
+                }
+            }
+            images to etas
+        }
+        if (updatedImages.isNotEmpty() && styleRef === style && style.isFullyLoaded) {
+            style.addImages(updatedImages)
+            addedStyleImages.addAll(updatedImages.keys)
+            lastUploadedStationEta.putAll(etaUpdates)
+        }
     }
     LaunchedEffect(liveBuses, styleRef) {
         val style = styleRef ?: return@LaunchedEffect
@@ -2963,10 +3018,8 @@ fun VelaMapView(
             images to FeatureCollection.fromFeatures(features)
         }
         if (styleRef !== style || !style.isFullyLoaded) return@LaunchedEffect
-        if (newImages.isNotEmpty()) {
-            style.addImages(newImages)
-            addedStyleImages.addAll(newImages.keys)
-        }
+        uploadImagesChunked(style, newImages)
+        if (styleRef !== style || !style.isFullyLoaded) return@LaunchedEffect
         style.getSourceAs<GeoJsonSource>(LIVE_BUSES_SRC)?.setGeoJson(busesFc)
     }
     // Bike-share stations (SPEC 8): their own source and layer, rebuilt on a new style or theme.
@@ -5687,8 +5740,6 @@ fun VelaMapView(
                 map.addOnCameraMoveListener {
                     lastCameraMoveMs[0] = android.os.SystemClock.uptimeMillis()
                     ovlRenderSettled[0] = false
-                    val wantPills = map.cameraPosition.zoom >= 14.8
-                    if (wantPills != showBusPills.value) showBusPills.value = wantPills
                     val tiltNow = map.cameraPosition.tilt
                     if (!tilted3d.value && tiltNow >= B3D_TILT_ON) tilted3d.value = true
                     else if (tilted3d.value && tiltNow < B3D_TILT_OFF) tilted3d.value = false
@@ -6203,11 +6254,7 @@ fun VelaMapView(
                 lastAppliedControls = null
                 lastAppliedFlock = null
                 lastAppliedSpeedCams = null
-                lastAppliedTransitLines = null
-                lastAppliedTransitOn = null
-                lastAppliedBusRouteSegments = null
-                lastAppliedBusRouteColor = null
-                lastAppliedBusRouteSegmentColors = null
+                lastAppliedExpectedBusTrace = null
                 lastTransitBusHidden = null
                 lastOsmStationsKey = null
                 origPoiTransitFilter = null
@@ -12308,41 +12355,6 @@ private fun applyData(
         lastAppliedSpeedCams = speedCameras
     }
 
-    // Red de Subtes y Trenes (Transporte YA)
-    if (tyTransitLines !== lastAppliedTransitLines || transitOn != lastAppliedTransitOn) {
-        val features = if (transitOn) {
-            tyTransitLines.filter { it.points.size >= 2 }.map { line ->
-                Feature.fromGeometry(LineString.fromLngLats(line.points.map { Point.fromLngLat(it.lng, it.lat) })).apply {
-                    addStringProperty("color", line.colorHex)
-                    addStringProperty("line_name", line.name)
-                }
-            }
-        } else emptyList()
-        style.getSourceAs<GeoJsonSource>(TRANSIT_NETWORK_SRC)?.setGeoJson(FeatureCollection.fromFeatures(features))
-        lastAppliedTransitLines = tyTransitLines
-        lastAppliedTransitOn = transitOn
-    }
-
-    // Recorrido de colectivo (Transporte YA)
-    if (busRouteSegments !== lastAppliedBusRouteSegments ||
-        busRouteColor != lastAppliedBusRouteColor ||
-        busRouteSegmentColors !== lastAppliedBusRouteSegmentColors
-    ) {
-        val features = busRouteSegments.mapIndexedNotNull { idx, seg ->
-            if (seg.size < 2) null
-            else Feature.fromGeometry(LineString.fromLngLats(seg.map { Point.fromLngLat(it.lng, it.lat) })).apply {
-                val segColor = busRouteSegmentColors.getOrNull(idx)?.takeIf { it.isNotBlank() }
-                    ?: busRouteColor
-                    ?: "#007AFF"
-                addStringProperty("color", segColor)
-            }
-        }
-        style.getSourceAs<GeoJsonSource>(BUS_ROUTE_SRC)?.setGeoJson(FeatureCollection.fromFeatures(features))
-        lastAppliedBusRouteSegments = busRouteSegments
-        lastAppliedBusRouteColor = busRouteColor
-        lastAppliedBusRouteSegmentColors = busRouteSegmentColors
-    }
-
     // Traza del colectivo esperado a la parada
     if (expectedBusTrace !== lastAppliedExpectedBusTrace) {
         if (expectedBusTrace.size >= 2) {
@@ -13026,7 +13038,7 @@ internal object BusMarkerFactory {
 
     private fun createArrowBitmap(context: Context, colorHex: String): Bitmap {
         val density = context.resources.displayMetrics.density
-        val scale = density.coerceIn(1.5f, 3.5f)
+        val scale = density.coerceIn(1.25f, 2.25f)
 
         val discD = 18f * scale
         val discR = discD / 2f
@@ -13088,7 +13100,7 @@ internal object BusMarkerFactory {
         colorHex: String
     ): Bitmap {
         val density = context.resources.displayMetrics.density
-        val scale = density.coerceIn(1.5f, 3.5f)
+        val scale = density.coerceIn(1.25f, 2.25f)
 
         val badgeH = 26f * scale
         val radius = 6.5f * scale
@@ -13201,6 +13213,34 @@ internal object BusMarkerFactory {
     }
 }
 
+private suspend fun uploadImagesChunked(
+    style: Style,
+    images: Map<String, Bitmap>,
+    chunkSize: Int = 24,
+) {
+    if (images.isEmpty() || !style.isFullyLoaded) return
+    if (images.size <= chunkSize) {
+        style.addImages(HashMap(images))
+        addedStyleImages.addAll(images.keys)
+        return
+    }
+    val entries = images.entries.toList()
+    var i = 0
+    while (i < entries.size) {
+        if (!style.isFullyLoaded) return
+        val end = minOf(i + chunkSize, entries.size)
+        val batch = HashMap<String, Bitmap>(end - i)
+        for (j in i until end) {
+            val e = entries[j]
+            batch[e.key] = e.value
+        }
+        style.addImages(batch)
+        addedStyleImages.addAll(batch.keys)
+        i = end
+        if (i < entries.size) kotlinx.coroutines.delay(16)
+    }
+}
+
 internal object StationMarkerFactory {
     private val cache = android.util.LruCache<String, Bitmap>(500)
 
@@ -13251,7 +13291,7 @@ internal object StationMarkerFactory {
         liveEta: String? = null,
     ): Bitmap {
         val density = context.resources.displayMetrics.density
-        val scale = density.coerceIn(1.5f, 3.5f)
+        val scale = density.coerceIn(1.25f, 2.25f)
 
         if (st.isSubte) {
             val letter = st.lineas.firstOrNull() ?: "S"
