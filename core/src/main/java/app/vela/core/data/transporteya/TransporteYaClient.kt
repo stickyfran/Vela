@@ -776,9 +776,13 @@ object TransporteYaClient {
         val hash: String? = null
     )
 
+    @Volatile
+    private var hashCheckedThisSession = false
+
     /** Inicia la precarga asíncrona de paradas y verifica si hay una versión más nueva vía /paradas/hash */
     fun preloadStopsAsync(http: OkHttpClient) {
         if (preloadingJob?.isActive == true) return
+        hashCheckedThisSession = true
         preloadingJob = CoroutineScope(Dispatchers.IO).launch {
             if (cachedStops == null) {
                 ensureStopsLoaded(http)
@@ -820,6 +824,9 @@ object TransporteYaClient {
                 if (!parsed.isNullOrEmpty()) {
                     cachedStops = parsed
                     stopsSpatialGrid = buildSpatialGrid(parsed)
+                    if (!hashCheckedThisSession) {
+                        preloadStopsAsync(http)
+                    }
                     return parsed
                 }
             }

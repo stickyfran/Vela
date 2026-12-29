@@ -178,7 +178,6 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
             }.onFailure { e ->
                 android.util.Log.e("VelaSTM", "Failed to unpack STM DB", e)
             }
-            app.vela.core.data.transporteya.TransporteYaClient.preloadStopsAsync(okhttp3.OkHttpClient())
         }
         Units.init(this)
         // The desktop window size Google's requests describe: picked once per install, then kept

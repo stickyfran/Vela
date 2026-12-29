@@ -2583,9 +2583,19 @@ class MapViewModel @Inject constructor(
                 }
             }
             while (isActive) {
+                app.vela.ui.AppVisibility.foreground.first { it }
                 if (_state.value.trackedBusLine != "*") break
+                val vp = viewport
                 val vehicles = withContext(Dispatchers.IO) {
-                    app.vela.core.data.transporteya.TransporteYaClient.getAllLiveBuses(http)
+                    if (vp != null && vp[4] >= 12.5) {
+                        app.vela.core.data.transporteya.TransporteYaClient.getLiveBusesInViewport(
+                            http, north = vp[2], south = vp[0], east = vp[3], west = vp[1], zoom = vp[4]
+                        ).ifEmpty {
+                            app.vela.core.data.transporteya.TransporteYaClient.getAllLiveBuses(http)
+                        }
+                    } else {
+                        app.vela.core.data.transporteya.TransporteYaClient.getAllLiveBuses(http)
+                    }
                 }
                 if (!isActive || _state.value.trackedBusLine != "*") break
                 _state.update { st ->
@@ -2661,6 +2671,7 @@ class MapViewModel @Inject constructor(
         stopBusesJob?.cancel()
         stopBusesJob = viewModelScope.launch {
             while (isActive) {
+                app.vela.ui.AppVisibility.foreground.first { it }
                 if (_state.value.selected?.id != ownerId || (_state.value.trackedBusLine != null && _state.value.trackedBusLine != "*")) break
                 if (_state.value.trackedBusLine == "*") {
                     delay(12_000)
@@ -2847,6 +2858,7 @@ class MapViewModel @Inject constructor(
             var hasCentered = false
             // 2. Loop de actualización en tiempo real de vehículos
             while (isActive) {
+                app.vela.ui.AppVisibility.foreground.first { it }
                 val vehicles = withContext(Dispatchers.IO) {
                     if (inUyTrack) app.vela.core.data.stm.MontevideoStmClient.getLiveBuses(http, linea)
                     else app.vela.core.data.transporteya.TransporteYaClient.getVehiclePositions(http, clean)
@@ -3895,45 +3907,27 @@ class MapViewModel @Inject constructor(
                 // its own, as Google's does ("eiffel tower" from the whole world goes to Paris,
                 // issue #652) instead of framing pins on three continents.
                 var landmarkTop: Place? = null
-                val refused = false
-                val res = if (!app.vela.ui.GoogleFree.on.value) dataSource.search(searchQuery, near, spanM, rankFrom = rankBias(near))
-                else {
-                    val t0 = System.currentTimeMillis()
-                    val local = googleFreeLocal(searchQuery, near)
-                    val localMs = System.currentTimeMillis() - t0
-                    // A NAME that Vela's own data finds near the view is answered from it alone
-                    // (issue #647): the open geocoder is two requests to a public server, took
-                    // most of ten seconds, and its hits for the same name in other towns made
-                    // the map fly out from the one on screen. It is still asked when nothing
-                    // near matches, and for addresses, which it knows better.
-                    // "Near" is capped at a city (issue #652): from a whole-world view every hit was
-                    // "inside the view", so any business named for the Eiffel Tower answered alone
-                    // and the open geocoder, which knows the real one, was never asked.
-                    val nearM = maxOf(viewSpanM ?: 0.0, GOOGLE_FREE_NEAR_M).coerceAtMost(GOOGLE_FREE_NEAR_CAP_M)
-                    val wideView = (viewSpanM ?: 0.0) > GOOGLE_FREE_WIDE_M
-                    val localNear = if (near == null) 0 else local.count { it.location.distanceTo(near) <= nearM }
-                    val category = app.vela.core.data.OfflineRank.isCategoryQuery(searchQuery)
-                    val alone = local.isNotEmpty() && (category || (!isAddress && localNear > 0))
-                    android.util.Log.i("VelaSearch", "without google: own data ${local.size} hit(s), ${localNear} near, in $localMs ms; open geocoder ${if (alone) "not asked" else "asked"}")
-                    if (alone) app.vela.core.model.SearchResult(searchQuery, local)
-                    else dataSource.search(searchQuery, near, spanM, rankFrom = rankBias(near)).let { r ->
-                        val open = r.places.filterNot { p ->
-                            local.any { l -> l.name.equals(p.name, ignoreCase = true) && l.location.distanceTo(p.location) < 120.0 }
-                        }
-                        // Zoomed out, the geocoder's ranking (fame, importance) leads: a landmark is
-                        // what a name typed over a continent means. Close in, Vela's own places lead.
-                        // Over a wide view Vela's own hits are matches near the PHONE, not the place
-                        // meant; only those carrying every typed word stay, five at most.
-                        val words = searchQuery.lowercase().split(Regex("\\W+")).filter { it.length > 1 }
-                        val localWide = local.filter { l -> words.all { w -> l.name.lowercase().contains(w) } }.take(5)
-                        fun norm(s: String) = s.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
-                        if (wideView && !category) open.firstOrNull()?.takeIf { norm(it.name) == norm(searchQuery) }?.let { landmarkTop = it }
-                        r.copy(places = if (wideView && !category) open + localWide else local + open)
-                    }
+                // Google refusing search (`SearchRefusal`: HTTP 429, its sorry page, its consent
+                // wall), now or a moment ago: the open search answers, as with Google off, and a
+                // card says why. The Open now wording means nothing to it: it gets the plain words.
+                var refused = false
+                val google = if (app.vela.ui.GoogleFree.on.value) null else try {
+                    unlessLinkDown { dataSource.search(searchQuery, near, spanM, rankFrom = rankBias(near)) }
+                } catch (e: app.vela.core.data.google.GoogleRefusedException) {
+                    refused = true
+                    null
                 }
                 val plain = if (refused) openNowBase?.takeIf { it != q } else null
                 if (plain != null || (refused && soonFor != null)) { openNowBase = null; _state.update { it.copy(openNowAuto = null) } }
                 if (refused) android.util.Log.i("VelaSearch", "google refused: the open search answers")
+                val asked = google ?: openSearch(plain ?: searchQuery, near, viewSpanM, isAddress) { landmarkTop = it }
+                // Google's open now answer reaches a few kilometers from the window's middle. When
+                // too few of its places pass the filter, the same words are asked around the view.
+                val res = if (openKind && google != null && openSpreadWanted(asked.places)) {
+                    val around = spreadOpenNow(searchQuery, near, vp, maxOf(spanM ?: 0.0, searchedOver ?: 0.0))
+                    if (around.isEmpty()) asked
+                    else asked.copy(places = app.vela.core.search.OpenSoon.join(asked.places, around, view = null, rank = true), nameOrder = false, focus = null, focusedSingle = false)
+                } else asked
                 // A typed house address whose results carry no such house number: the search
                 // endpoint ranks by prominence over the window and answered "459 Ralston" typed
                 // from another state with businesses named Ralston. Google's autocomplete
@@ -4068,7 +4062,7 @@ class MapViewModel @Inject constructor(
                             // The mark was set as the search started; a chip turned off meanwhile stays off.
                             openNowAuto = if (soon == null) it.openNowAuto else it.openNowAuto.takeIf { soon.kept > 0 },
                             // Three full pages back = the window holds more; offer the next three.
-                            resultsMoreQuery = if (!refused && (res.places.size >= 40 || res.focus != null)) q else null, resultsLoadingMore = false,
+                            resultsMoreQuery = if (!refused && (asked.places.size >= 40 || res.focus != null)) q else null, resultsLoadingMore = false,
                             resultsBranches = res.focus != null, resultsBranchesLoaded = false,
                         )
                     }
@@ -12845,8 +12839,12 @@ class MapViewModel @Inject constructor(
                     )
                 }.getOrNull()
             }
+            val isLocalRegion = app.vela.core.data.transporteya.TransporteYaClient.isInCoverage(cLat, cLng) ||
+                app.vela.core.data.stm.MontevideoStmClient.isInCoverage(cLat, cLng)
             val stops = if (live != null) {
-                withContext(Dispatchers.IO) { runCatching { transitStopCache.store(s0, w0, n0, e0, live) } }
+                if (!isLocalRegion) {
+                    withContext(Dispatchers.IO) { runCatching { transitStopCache.store(s0, w0, n0, e0, live) } }
+                }
                 live
             } else {
                 // Offline / fetch failed: the disk cache is the floor. Null there too -> keep whatever
@@ -12891,6 +12889,7 @@ class MapViewModel @Inject constructor(
     }
 
     private var trainEtasJob: kotlinx.coroutines.Job? = null
+    private val trainEtaFetchedAt = mutableMapOf<String, Long>()
 
     private fun refreshVisibleTrainEtas(
         stops: List<app.vela.core.data.transit.Transitous.MapStop>,
@@ -12899,9 +12898,20 @@ class MapViewModel @Inject constructor(
         zoom: Double
     ) {
         if (!_state.value.isTransitActive || zoom < 12.2) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val staleIds = trainEtaFetchedAt.entries.filter { now - it.value > 300_000L }.map { it.key }
+        if (staleIds.isNotEmpty()) {
+            staleIds.forEach { trainEtaFetchedAt.remove(it) }
+            _state.update { st -> st.copy(trainEtaByStopId = st.trainEtaByStopId - staleIds.toSet()) }
+        }
         val centerPt = LatLng(centerLat, centerLng)
         val nearestTrains = stops
-            .filter { it.isTren && it.stopId !in _state.value.trainEtaByStopId }
+            .filter {
+                it.isTren && (
+                    it.stopId !in _state.value.trainEtaByStopId ||
+                        now - (trainEtaFetchedAt[it.stopId] ?: 0L) > 90_000L
+                    )
+            }
             .sortedBy { centerPt.distanceTo(LatLng(it.lat, it.lon)) }
             .take(3)
         if (nearestTrains.isEmpty()) return
@@ -12918,6 +12928,8 @@ class MapViewModel @Inject constructor(
                 }.awaitAll().filterNotNull().toMap()
             }
             if (updates.isNotEmpty() && _state.value.isTransitActive) {
+                val ts = android.os.SystemClock.elapsedRealtime()
+                updates.keys.forEach { trainEtaFetchedAt[it] = ts }
                 _state.update { st ->
                     st.copy(trainEtaByStopId = st.trainEtaByStopId + updates)
                 }

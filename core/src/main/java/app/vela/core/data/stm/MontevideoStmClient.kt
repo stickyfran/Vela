@@ -47,6 +47,11 @@ object MontevideoStmClient {
     private var cachedLiveSnapshot: Pair<Long, List<TransporteYaClient.VehiclePosition>>? = null
     private val liveLock = Any()
 
+    private val routeCacheLock = Any()
+    private val routeCache = object : LinkedHashMap<String, TransporteYaClient.RoutePath>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TransporteYaClient.RoutePath>?): Boolean = size > 64
+    }
+
     /** Bounding box de Montevideo, Canelones y San José (Uruguay) */
     fun isInCoverage(lat: Double, lng: Double): Boolean {
         return lat in -35.15..-34.15 && lng in -57.10..-55.20
@@ -143,7 +148,7 @@ object MontevideoStmClient {
         val result = ArrayList<Transitous.MapStop>()
         runCatching {
             database.rawQuery(
-                "SELECT id, name, lat, lon, lines_csv FROM stops WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
+                "SELECT id, name, lat, lon, lines_csv FROM stops WHERE lat BETWEEN CAST(? AS REAL) AND CAST(? AS REAL) AND lon BETWEEN CAST(? AS REAL) AND CAST(? AS REAL)",
                 arrayOf(south.toString(), north.toString(), west.toString(), east.toString())
             ).use { c ->
                 while (c.moveToNext()) {
@@ -173,14 +178,14 @@ object MontevideoStmClient {
     fun getRoutePath(linea: String): TransporteYaClient.RoutePath {
         val clean = linea.trim().uppercase(Locale.ROOT)
         if (clean.isBlank()) return TransporteYaClient.RoutePath()
+        synchronized(routeCacheLock) {
+            routeCache[clean]?.let { return it }
+        }
         val database = openDb() ?: return TransporteYaClient.RoutePath()
         val segments = mutableListOf<List<LatLng>>()
         val rich = mutableListOf<TransporteYaClient.RouteSegment>()
-        runCatching {
-            database.rawQuery(
-                "SELECT variant_id, line, way, origin, destination, polyline FROM variants WHERE UPPER(line) = ?",
-                arrayOf(clean)
-            ).use { c ->
+        fun queryBySql(sql: String) {
+            database.rawQuery(sql, arrayOf(clean)).use { c ->
                 while (c.moveToNext()) {
                     val vid = c.getString(0).orEmpty()
                     val l = c.getString(1).orEmpty()
@@ -210,11 +215,21 @@ object MontevideoStmClient {
                 }
             }
         }
-        return TransporteYaClient.RoutePath(
+        runCatching {
+            queryBySql("SELECT variant_id, line, way, origin, destination, polyline FROM variants WHERE line = ?")
+            if (segments.isEmpty()) {
+                queryBySql("SELECT variant_id, line, way, origin, destination, polyline FROM variants WHERE UPPER(line) = ?")
+            }
+        }
+        val result = TransporteYaClient.RoutePath(
             segments = segments,
             colorHex = getColorForLine(clean),
             richSegments = rich
         )
+        if (result.segments.isNotEmpty()) {
+            synchronized(routeCacheLock) { routeCache[clean] = result }
+        }
+        return result
     }
 
     @Serializable
