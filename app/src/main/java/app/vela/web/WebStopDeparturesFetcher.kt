@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -44,8 +45,10 @@ class WebStopDeparturesFetcher @Inject constructor(
     private val seq = java.util.concurrent.atomic.AtomicLong()
     private val pending = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<String>>()
     @Volatile private var currentId: String = ""
+    @Volatile private var extractedId: String = ""
     @Volatile private var webView: WebView? = null
     private var reap: Runnable? = null
+    private var extractTask: Runnable? = null
 
     /** Free the WebView after a quiet period. A warm fetcher otherwise pins a full
      *  maps.google.com page (DOM + renderer) for the rest of the session, and several warm
@@ -58,10 +61,30 @@ class WebStopDeparturesFetcher @Inject constructor(
         main.postDelayed(r, REAP_IDLE_MS)
     }
 
+    private fun cancelExtract() {
+        extractTask?.let(main::removeCallbacks)
+        extractTask = null
+    }
+
+    private fun failPending() {
+        pending.keys.toList().forEach { id ->
+            pending.remove(id)?.complete("")
+        }
+    }
+
     /** Destroy the WebView immediately. Must run on the main thread (WebView requirement). */
-    private fun reapNow() {
-        webView?.let { runCatching { it.loadUrl("about:blank"); it.destroy() } }
+    private fun reapNow(loadBlank: Boolean = true) {
+        cancelExtract()
+        val wv = webView
         webView = null
+        extractedId = ""
+        failPending()
+        wv?.let {
+            runCatching {
+                if (loadBlank) it.loadUrl("about:blank")
+                it.destroy()
+            }
+        }
     }
 
     init {
@@ -90,10 +113,13 @@ class WebStopDeparturesFetcher @Inject constructor(
     suspend fun fetch(featureId: String): StopDepartures? = mutex.withLock {
         cancelReap()
         try {
-            withContext(Dispatchers.Main) { webView?.onResume() } // asleep between fetches
+            withContext(Dispatchers.Main) { runCatching { webView?.onResume() } } // asleep between fetches
             fetchLocked(featureId)
         } finally {
-            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) { runCatching { webView?.onPause() } }
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                cancelExtract()
+                runCatching { webView?.onPause() }
+            }
             scheduleReap()
         }
     }
@@ -118,10 +144,14 @@ class WebStopDeparturesFetcher @Inject constructor(
         // positional and agency-shaped, so a "this stop parses wrong" report is only diagnosable from the
         // actual blob. Release builds never write it.
         if (app.vela.BuildConfig.DEBUG && !raw.isNullOrEmpty()) {
-            runCatching { java.io.File(context.filesDir, "depdump.txt").writeText(raw) }
+            withContext(Dispatchers.IO) {
+                runCatching { java.io.File(context.filesDir, "depdump.txt").writeText(raw) }
+            }
         }
         return if (raw.isNullOrEmpty()) null
-        else runCatching { StopDeparturesParser.parse(raw) }.getOrNull()
+        else withContext(Dispatchers.Default) {
+            runCatching { StopDeparturesParser.parse(raw) }.getOrNull()
+        }
     }
 
     /** cid = LOW half of the `0xHIGH:0xLOW` feature id as unsigned decimal (the `?cid=` deep-link). */
@@ -132,9 +162,12 @@ class WebStopDeparturesFetcher @Inject constructor(
 
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun load(url: String, id: String) = withContext(Dispatchers.Main) {
+        cancelExtract()
         val wv = webView ?: WebView(context).also {
             it.settings.javaScriptEnabled = true
             it.settings.domStorageEnabled = true
+            it.settings.loadsImagesAutomatically = false
+            it.settings.blockNetworkImage = true
             it.settings.userAgentString = VelaConfig.USER_AGENT // desktop UA -> desktop web Maps
             it.addJavascriptInterface(Bridge(), "VelaBridge")
             it.webViewClient = object : WebViewClient() {
@@ -143,14 +176,32 @@ class WebStopDeparturesFetcher @Inject constructor(
                     return scheme != null && scheme != "https" && scheme != "http"
                 }
                 override fun onPageFinished(view: WebView?, u: String?) {
+                    if (view == null || view !== webView) return
+                    if (u.isNullOrBlank() || u == "about:blank") return
                     val idNow = currentId
-                    main.postDelayed({ view?.evaluateJavascript(extract(idNow), null) }, SETTLE_MS)
+                    if (idNow.isEmpty() || extractedId == idNow) return
+                    extractedId = idNow
+                    cancelExtract()
+                    val task = Runnable {
+                        if (view === webView && currentId == idNow) {
+                            runCatching { view.evaluateJavascript(extract(idNow), null) }
+                        }
+                    }
+                    extractTask = task
+                    main.postDelayed(task, SETTLE_MS)
+                }
+                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                    android.util.Log.w("WebStopDepartures", "WebView renderer gone (didCrash=${detail?.didCrash()})")
+                    if (view === webView) reapNow(loadBlank = false)
+                    else runCatching { view?.destroy() }
+                    return true
                 }
             }
             webView = it
         }
         currentId = id
-        wv.loadUrl(url)
+        extractedId = ""
+        runCatching { wv.loadUrl(url) }.onFailure { pending.remove(id)?.complete("") }
     }
 
     private companion object {
@@ -163,6 +214,8 @@ class WebStopDeparturesFetcher @Inject constructor(
          *  it a beat after page-finish, so poll up to ~7 s. Same shape as WebDirectionsFetcher. */
         fun extract(id: String) = """
             (function(){
+              if (window.__velaExtractId === '$id') return;
+              window.__velaExtractId = '$id';
               var tries = 0;
               function findBest(){
                 var s = window.APP_INITIALIZATION_STATE, best = "";
@@ -175,6 +228,7 @@ class WebStopDeparturesFetcher @Inject constructor(
                 return best;
               }
               function attempt(){
+                if (window.__velaExtractId !== '$id') return;
                 var best = findBest();
                 if (best && best.length > 5000){ VelaBridge.onResult('$id', best.slice(0, 1500000)); return; }
                 if (tries++ < 12) setTimeout(attempt, 600);

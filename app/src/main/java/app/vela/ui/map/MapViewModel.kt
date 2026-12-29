@@ -4085,19 +4085,28 @@ class MapViewModel @Inject constructor(
     }
 
     private fun routeTransit(origin: LatLng, dest: LatLng, timeMode: Int = 0, timeEpochSec: Long? = null, etaKey: String? = null) {
+        fun stillWanted() = _state.value.directionsOpen && _state.value.travelMode == TravelMode.TRANSIT
+        routeJob?.cancel()
         _state.update { it.copy(routes = emptyList(), activeRoute = null, transit = emptyList(), transitLoading = true, transitPreview = null, status = null) }
         val prefer = _state.value.transitPrefer
-        viewModelScope.launch {
-            val trips = runCatching { webDirections.transit(origin, dest, timeMode, timeEpochSec, prefer) }.getOrDefault(emptyList())
+        routeJob = viewModelScope.launch {
+            val trips = try {
+                webDirections.transit(origin, dest, timeMode, timeEpochSec, prefer)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e // superseded by a newer route() / clearRoute() — don't touch state on a dead job
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (!stillWanted()) return@launch
             _state.update {
-                if (it.travelMode != TravelMode.TRANSIT) it // user switched away mid-load
+                if (!it.directionsOpen || it.travelMode != TravelMode.TRANSIT) it // user backed out / switched away mid-load
                 else it.copy(
                     transit = trips,
                     transitLoading = false,
                     status = if (trips.isEmpty()) appContext.getString(R.string.mapvm_no_transit_routes) else null,
                 )
             }
-            if (etaKey != null) {
+            if (etaKey != null && stillWanted()) {
                 trips.firstOrNull()?.durationText?.let { publishModeEta(etaKey, TravelMode.TRANSIT, transitChipText(it)) }
                 val s = _state.value
                 prefetchModeEtas(etaKey, origin, dest, s.directionsWaypoints.map { it.location }, s.avoidTolls, s.avoidHighways, timeMode, timeEpochSec, except = TravelMode.TRANSIT)
@@ -4145,8 +4154,9 @@ class MapViewModel @Inject constructor(
         modeEtaJob?.cancel()
         val known = modeEtaCache[key].orEmpty()
         // Cheap OSRM modes first; transit last because it is a hidden-WebView page load.
+        // Skip speculative transit WebView loads on low-RAM devices to avoid renderer OOM/stutter.
         val missing = listOf(TravelMode.DRIVE, TravelMode.WALK, TravelMode.BICYCLE, TravelMode.TRANSIT)
-            .filter { it != except && it !in known }
+            .filter { it != except && it !in known && !(it == TravelMode.TRANSIT && app.vela.ui.MemoryPressure.lowRam) }
         if (missing.isEmpty()) return
         modeEtaJob = viewModelScope.launch {
             for (m in missing) {

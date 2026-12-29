@@ -76,11 +76,12 @@ class WebPhotoFetcher @Inject constructor(
 
     /** Destroy the WebView immediately. Main thread only (WebView requirement). The next
      *  [warm]/fetch rebuilds it via `ensureWebView`, exactly as after a renderer death. */
-    private fun reapNow() {
-        val wv = webView ?: return
+    private fun reapNow(loadBlank: Boolean = true) {
+        val wv = webView
         webView = null
         warmed = false
-        runCatching { wv.loadUrl("about:blank"); wv.destroy() }
+        pending.keys.toList().forEach { id -> pending.remove(id)?.complete("") }
+        wv?.let { runCatching { if (loadBlank) it.loadUrl("about:blank"); it.destroy() } }
     }
 
     // featureId → its scraped gallery. Re-tapping a place (or bouncing back from directions) then
@@ -163,6 +164,12 @@ class WebPhotoFetcher @Inject constructor(
                     override fun onPageFinished(view: WebView?, url: String?) {
                         main.postDelayed({ if (view != null && view === webView && pending.isEmpty()) runCatching { view.onPause() } }, 2_000)
                     }
+                    override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                        android.util.Log.w("WebPhoto", "WebView renderer gone (didCrash=${detail?.didCrash()})")
+                        if (view === webView) reapNow(loadBlank = false)
+                        else runCatching { view?.destroy() }
+                        return true
+                    }
                 }
                 wv.loadUrl("https://www.google.com/maps?hl=en")
             }
@@ -215,6 +222,13 @@ class WebPhotoFetcher @Inject constructor(
                             }
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 main.postDelayed({ if (!ready.isCompleted) ready.complete(Unit) }, SETTLE_MS)
+                            }
+                            override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                                android.util.Log.w("WebPhoto", "WebView renderer gone (didCrash=${detail?.didCrash()})")
+                                if (!ready.isCompleted) ready.complete(Unit)
+                                if (view === webView) reapNow(loadBlank = false)
+                                else runCatching { view?.destroy() }
+                                return true
                             }
                         }
                         // Blank the PREVIOUS place's DOM before navigating: on a slow load the MAX_LOAD

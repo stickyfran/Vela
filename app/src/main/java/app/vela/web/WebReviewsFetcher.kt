@@ -66,9 +66,11 @@ class WebReviewsFetcher @Inject constructor(
     }
 
     /** Destroy the WebView immediately. Must run on the main thread (WebView requirement). */
-    private fun reapNow() {
-        webView?.let { runCatching { it.loadUrl("about:blank"); it.destroy() } }
+    private fun reapNow(loadBlank: Boolean = true) {
+        val wv = webView
         webView = null
+        pending.keys.toList().forEach { id -> pending.remove(id)?.complete("") }
+        wv?.let { runCatching { if (loadBlank) it.loadUrl("about:blank"); it.destroy() } }
     }
 
     init {
@@ -183,6 +185,13 @@ class WebReviewsFetcher @Inject constructor(
                                     "location.host+location.pathname.slice(0,40)+' lang='+document.documentElement.lang+' nav='+navigator.language",
                                 ) { v -> diag.record("reviews", "page loaded", v?.trim('"')) }
                                 main.postDelayed({ if (!ready.isCompleted) ready.complete(Unit) }, SETTLE_MS)
+                            }
+                            override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                                android.util.Log.w("WebReviews", "WebView renderer gone (didCrash=${detail?.didCrash()})")
+                                if (!ready.isCompleted) ready.complete(Unit)
+                                if (view === webView) reapNow(loadBlank = false)
+                                else runCatching { view?.destroy() }
+                                return true
                             }
                         }
                         // Blank the PREVIOUS place's DOM before navigating — a slow load could otherwise

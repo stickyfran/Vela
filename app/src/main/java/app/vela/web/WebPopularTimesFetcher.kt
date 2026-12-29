@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -64,10 +65,13 @@ class WebPopularTimesFetcher @Inject constructor(
     }
 
     /** Destroy the WebView immediately. Must run on the main thread (WebView requirement). */
-    private fun reapNow() {
-        webView?.let { runCatching { it.loadUrl("about:blank"); it.destroy() } }
+    private fun reapNow(loadBlank: Boolean = true) {
+        val wv = webView
         webView = null
+        warm?.let { if (!it.isCompleted) it.complete(Unit) }
         warm = null // ensureWarm re-runs the warm sequence on the next fetch
+        pending.keys.toList().forEach { id -> pending.remove(id)?.complete("") }
+        wv?.let { runCatching { if (loadBlank) it.loadUrl("about:blank"); it.destroy() } }
     }
 
     init {
@@ -107,7 +111,12 @@ class WebPopularTimesFetcher @Inject constructor(
         val raw = try {
             withTimeoutOrNull(TOTAL_TIMEOUT_MS) {
                 ensureWarm()
-                withContext(Dispatchers.Main) { webView?.onResume(); webView?.evaluateJavascript(script(id, url), null) }
+                withContext(Dispatchers.Main) {
+                    runCatching {
+                        webView?.onResume()
+                        webView?.evaluateJavascript(script(id, url), null)
+                    }
+                }
                 deferred.await()
             }
         } finally {
@@ -159,11 +168,18 @@ class WebPopularTimesFetcher @Inject constructor(
                 return scheme != null && scheme != "https" && scheme != "http"
             }
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (view == null || view !== webView) return
                 finishes++
                 when (finishes) {
-                    1 -> main.postDelayed({ view?.loadUrl(calibration.current().sessionWarmUrl) }, 500)
+                    1 -> main.postDelayed({ if (view === webView) runCatching { view.loadUrl(calibration.current().sessionWarmUrl) } }, 500)
                     else -> main.postDelayed({ if (!w.isCompleted) w.complete(Unit) }, SETTLE_MS)
                 }
+            }
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                android.util.Log.w("WebPopularTimes", "WebView renderer gone (didCrash=${detail?.didCrash()})")
+                if (view === webView) reapNow(loadBlank = false)
+                else runCatching { view?.destroy() }
+                return true
             }
         }
         webView = wv

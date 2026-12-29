@@ -484,6 +484,13 @@ private fun buildPanelWebView(
             if (fullScreen) view?.requestFocus()
             view?.evaluateJavascript(carveScript(dark, fullScreen), null)
         }
+
+        override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+            android.util.Log.w("VelaPanel", "WebView renderer gone (didCrash=${detail?.didCrash()})")
+            runCatching { view?.destroy() }
+            onFail()
+            return true
+        }
     }
     // Follows the app's language like the inline scraper (issue #278; the full page caught up on
     // 2026-09-13, issue #359): everything the carve keys on by TEXT (the reviews tab, the Sort

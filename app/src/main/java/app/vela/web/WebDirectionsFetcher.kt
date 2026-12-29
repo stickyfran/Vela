@@ -4,8 +4,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import app.vela.core.VelaConfig
@@ -19,6 +22,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayInputStream
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -55,8 +59,10 @@ class WebDirectionsFetcher @Inject constructor(
     private val seq = java.util.concurrent.atomic.AtomicLong()
     private val pending = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<String>>()
     @Volatile private var currentId: String = "" // the id of the page being loaded now — baked into its EXTRACT
+    @Volatile private var extractedId: String = "" // prevents duplicate extract pollers on repeated onPageFinished
     @Volatile private var webView: WebView? = null
     private var reap: Runnable? = null
+    private var extractTask: Runnable? = null
 
     /** Free the WebView after a quiet period (issue #182): a warm fetcher pins a full
      *  maps.google.com page for the rest of the session, and several warm fetchers at once is
@@ -68,10 +74,30 @@ class WebDirectionsFetcher @Inject constructor(
         main.postDelayed(r, REAP_IDLE_MS)
     }
 
+    private fun cancelExtract() {
+        extractTask?.let(main::removeCallbacks)
+        extractTask = null
+    }
+
+    private fun failPending() {
+        pending.keys.toList().forEach { id ->
+            pending.remove(id)?.complete("")
+        }
+    }
+
     /** Destroy the WebView immediately. Must run on the main thread (WebView requirement). */
-    private fun reapNow() {
-        webView?.let { runCatching { it.loadUrl("about:blank"); it.destroy() } }
+    private fun reapNow(loadBlank: Boolean = true) {
+        cancelExtract()
+        val wv = webView
         webView = null
+        extractedId = ""
+        failPending()
+        wv?.let {
+            runCatching {
+                if (loadBlank) it.loadUrl("about:blank")
+                it.destroy()
+            }
+        }
     }
 
     init {
@@ -110,10 +136,13 @@ class WebDirectionsFetcher @Inject constructor(
     ): List<TransitItinerary> = mutex.withLock {
         cancelReap()
         try {
-            withContext(Dispatchers.Main) { webView?.onResume() } // asleep between fetches
+            withContext(Dispatchers.Main) { runCatching { webView?.onResume() } } // asleep between fetches
             transitLocked(origin, destination, timeMode, timeEpochSec, prefer)
         } finally {
-            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) { runCatching { webView?.onPause() } }
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                cancelExtract()
+                runCatching { webView?.onPause() }
+            }
             scheduleReap()
         }
     }
@@ -158,39 +187,104 @@ class WebDirectionsFetcher @Inject constructor(
             pending.remove(id)
         }
         return if (raw.isNullOrEmpty()) emptyList()
-        else runCatching { TransitParser.parse(raw, origin, destination) }.getOrDefault(emptyList())
+        else withContext(Dispatchers.Default) {
+            runCatching { TransitParser.parse(raw, origin, destination) }.getOrDefault(emptyList())
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun load(url: String, id: String) = withContext(Dispatchers.Main) {
+        cancelExtract()
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setCookie("https://www.google.com", "SOCS=CAESHAgBEhIaAB; path=/; domain=.google.com")
+        cm.setCookie("https://www.google.com", "CONSENT=YES+; path=/; domain=.google.com")
         val wv = webView ?: WebView(context).also {
             it.settings.javaScriptEnabled = true
             it.settings.domStorageEnabled = true
+            // We only read window.APP_INITIALIZATION_STATE — never render map tiles or photos.
+            it.settings.loadsImagesAutomatically = false
+            it.settings.blockNetworkImage = true
             // Desktop UA → desktop web Maps (mobile UA deep-links to intent://).
             it.settings.userAgentString = VelaConfig.USER_AGENT
             it.addJavascriptInterface(Bridge(), "VelaBridge")
             it.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    if (request != null && blocked(request)) {
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                    return null
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val scheme = request?.url?.scheme
                     return scheme != null && scheme != "https" && scheme != "http"
                 }
+
                 override fun onPageFinished(view: WebView?, u: String?) {
+                    if (view == null || view !== webView) return
+                    if (u.isNullOrBlank() || u == "about:blank") return
                     // Bake THIS page's request id into the extractor so its (possibly late) poller can only
-                    // complete its own deferred, never a newer request's.
+                    // complete its own deferred, never a newer request's. Avoid scheduling duplicate pollers
+                    // if Google's SPA fires onPageFinished more than once for the same request.
                     val idNow = currentId
-                    main.postDelayed({ view?.evaluateJavascript(extract(idNow), null) }, SETTLE_MS)
+                    if (idNow.isEmpty() || extractedId == idNow) return
+                    extractedId = idNow
+                    cancelExtract()
+                    val task = Runnable {
+                        if (view === webView && currentId == idNow) {
+                            runCatching { view.evaluateJavascript(extract(idNow), null) }
+                        }
+                    }
+                    extractTask = task
+                    main.postDelayed(task, SETTLE_MS)
+                }
+
+                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                    android.util.Log.w("WebDirections", "WebView renderer gone (didCrash=${detail?.didCrash()})")
+                    if (view === webView) reapNow(loadBlank = false)
+                    else runCatching { view?.destroy() }
+                    return true
                 }
             }
             webView = it
         }
         currentId = id
-        wv.loadUrl(url)
+        extractedId = ""
+        runCatching { wv.loadUrl(url) }.onFailure { pending.remove(id)?.complete("") }
     }
 
     private companion object {
         const val TOTAL_TIMEOUT_MS = 20_000L
         const val REAP_IDLE_MS = 120_000L // destroy the idle WebView after this quiet period (issue #182)
         const val SETTLE_MS = 1_800L
+
+        private val BLOCKED_HOSTS = listOf(
+            "doubleclick.net", "googleadservices.com", "googlesyndication.com",
+            "google-analytics.com", "googletagmanager.com", "adservice.google",
+            "csi.gstatic.com", "fonts.gstatic.com", "fonts.googleapis.com",
+            "googleusercontent.com", "streetviewpixels-pa.googleapis.com",
+        )
+        private val BLOCKED_PATHS = listOf(
+            "/gen_204", "/log204", "/log?", "/domainreliability/",
+            "/maps/vt", "/maps/vt/", "/kh/", "/kh?",
+        )
+
+        private fun blocked(req: WebResourceRequest): Boolean {
+            val url = req.url ?: return false
+            val host = url.host.orEmpty()
+            val path = url.path.orEmpty() + "?" + url.query.orEmpty()
+            if (BLOCKED_HOSTS.any { host == it || host.endsWith(".$it") }) return true
+            if (host.startsWith("khms") && host.endsWith(".google.com")) return true
+            if (host == "play.google.com" && path.startsWith("/log")) return true
+            if (BLOCKED_PATHS.any { path.contains(it) }) return true
+            val p = url.path.orEmpty().lowercase()
+            if (p.endsWith(".png") || p.endsWith(".jpg") || p.endsWith(".jpeg") ||
+                p.endsWith(".webp") || p.endsWith(".gif") || p.endsWith(".woff2") ||
+                p.endsWith(".woff") || p.endsWith(".ttf")
+            ) return true
+            return false
+        }
 
         /** Pull the directions response string out of APP_INITIALIZATION_STATE —
          *  the `)]}'`-guarded array Google embeds under slot [3] (minified key).
@@ -200,6 +294,8 @@ class WebDirectionsFetcher @Inject constructor(
          *  page-finish, so we poll for up to ~7 s. */
         fun extract(id: String) = """
             (function(){
+              if (window.__velaExtractId === '$id') return;
+              window.__velaExtractId = '$id';
               var tries = 0;
               function findBest(){
                 var s = window.APP_INITIALIZATION_STATE, best = "";
@@ -212,6 +308,7 @@ class WebDirectionsFetcher @Inject constructor(
                 return best;
               }
               function attempt(){
+                if (window.__velaExtractId !== '$id') return;
                 var best = findBest();
                 if (best && best.length > 5000){ VelaBridge.onResult('$id', best.slice(0, 1500000)); return; }
                 if (tries++ < 12) setTimeout(attempt, 600);
