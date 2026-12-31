@@ -3182,6 +3182,7 @@ fun RouteDetailSheet(
             Modifier
                 .fillMaxWidth()
                 .weight(0.54f)
+                .dpadHighlight(androidx.compose.ui.graphics.RectangleShape)
                 .clickable { onClose() }
         ) {
             if (hasDirectionInfo) {
