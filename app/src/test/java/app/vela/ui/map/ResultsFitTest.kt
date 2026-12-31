@@ -70,4 +70,19 @@ class ResultsFitTest {
     @Test fun `a list is framed by its middle and leaves a far place out`() {
         assertEquals(sf, ResultsFit.list(listOf(davis) + sf))
     }
+
+    @Test fun `dense local hits frame the neighborhood instead of chaining 20-35 km across the metro`() {
+        val anchor = LatLng(-34.588, -58.430)
+        val local = listOf(
+            LatLng(-34.586, -58.428),
+            LatLng(-34.591, -58.433),
+            LatLng(-34.583, -58.422),
+        )
+        val metro = listOf(
+            LatLng(-34.770, -58.430), // ~20 km south
+            LatLng(-34.900, -58.430), // ~35 km south
+        )
+        val localView = view(anchor.lat, anchor.lng, 2.0)
+        assertEquals(local, fit(local + metro, anchor, localView))
+    }
 }

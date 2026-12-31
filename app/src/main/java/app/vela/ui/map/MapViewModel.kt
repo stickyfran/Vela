@@ -1986,7 +1986,7 @@ class MapViewModel @Inject constructor(
         routeJob?.cancel()
         _state.update {
             it.copy(
-                selected = base, center = base.location, placesHere = emptyList(), reviews = emptyList(),
+                selected = base, center = base.location, centerZoom = null, placesHere = emptyList(), reviews = emptyList(),
                 reviewsLoading = false, reviewsFound = 0, photosLoading = false, loadingDetails = false,
                 stopDepartures = null, stopDeparturesLoading = false, stopDeparturesFor = null,
                 directionsOpen = false, routes = emptyList(), activeRoute = null,
@@ -2463,7 +2463,7 @@ class MapViewModel @Inject constructor(
         routeJob?.cancel()
         _state.update {
             it.copy(
-                selected = base, center = base.location, placesHere = emptyList(), reviews = emptyList(),
+                selected = base, center = base.location, centerZoom = null, placesHere = emptyList(), reviews = emptyList(),
                 reviewsLoading = false, reviewsFound = 0, photosLoading = false, loadingDetails = false,
                 stopDepartures = null, stopDeparturesLoading = false, stopDeparturesFor = null,
                 // Same cohesion rule as selectPlace: a new destination closes the old chooser.
@@ -4191,7 +4191,7 @@ class MapViewModel @Inject constructor(
                         // A city, a state or a country is framed whole, as Google flies to it (OpenFarName.frame).
                         val cfg = appContext.resources.configuration
                         val frame = app.vela.core.search.OpenFarName.let { f -> f.frame(top, f.on(), cfg.screenWidthDp.toDouble(), cfg.screenHeightDp.toDouble()) }
-                        if (!s.pickingOrigin && !s.pickingDest && !s.pickingStop) selectPlace(top)
+                        if (!s.pickingOrigin && !s.pickingDest && !s.pickingStop) selectPlace(top, frame = frame)
                     }
                 } else {
                     // The Open now default found nothing open (#1027): the plain search instead, with
@@ -4860,8 +4860,10 @@ class MapViewModel @Inject constructor(
         }
     }
 
-    /** Open [p]. [lookup] false opens it as it is, asking nothing about it (Home and Work). */
-    fun selectPlace(p: Place, lookup: Boolean = true) {
+    /** Open [p]. [lookup] false opens it as it is, asking nothing about it (Home and Work). [frame]
+     *  aims the camera there in place of [p]'s point and `Place.areaZoom` (an area a search opens
+     *  on its own, `OpenFarName.frame`). */
+    fun selectPlace(p: Place, lookup: Boolean = true, frame: app.vela.core.search.OpenFarName.Frame? = null) {
         if (p.id.startsWith("transporte_ya:line:")) {
             val linea = p.id.removePrefix("transporte_ya:line:")
             _state.update { it.copy(query = p.name, suggestions = emptyList(), localSuggestions = emptyList()) }
@@ -4870,7 +4872,7 @@ class MapViewModel @Inject constructor(
         }
         // A custom map's planned route, picked from the list: its line's own sheet.
         if (p.id.startsWith(ROUTE_ROW_ID)) {
-            shapeForRow(p)?.let { openShape(it, p.location); _state.update { s -> s.copy(center = p.location) } }
+            shapeForRow(p)?.let { openShape(it, p.location); _state.update { s -> s.copy(center = p.location, centerZoom = null) } }
             return
         }
         // A business that hides its address has no point to go to: never a stop, an end or Home.
@@ -4924,7 +4926,7 @@ class MapViewModel @Inject constructor(
                 // dot's own is from the point the dots were fetched around. A result along the route
                 // keeps its distance along the route (RouteCorridor), the number its card showed.
                 // A business that hides its address leaves the map where it is: its point is a stand-in.
-                selected = withListNote(app.vela.core.search.ShownDistance.of(p, if (it.navigating || it.alongRouteDest != null) null else app.vela.core.search.ShownDistance.from(it.myLocation, it.myLocationStale))), center = if (app.vela.core.search.UnlocatedPlaces.has(p)) it.center else p.location, centerZoom = p.areaZoom(), reviews = emptyList(), suggestions = emptyList(), querySuggestions = emptyList(), localSuggestions = emptyList(),
+                selected = withListNote(app.vela.core.search.ShownDistance.of(p, if (it.navigating || it.alongRouteDest != null) null else app.vela.core.search.ShownDistance.from(it.myLocation, it.myLocationStale))), center = if (app.vela.core.search.UnlocatedPlaces.has(p)) it.center else frame?.center ?: p.location, centerZoom = frame?.zoom ?: p.areaZoom(), reviews = emptyList(), suggestions = emptyList(), querySuggestions = emptyList(), localSuggestions = emptyList(),
                 placesHere = placesAt(p, it.results), loadingDetails = false, photosLoading = false,
                 // Picking a NEW place while a route chooser is open closes it: the chooser
                 // belonged to the previous destination and kept covering the fresh place
@@ -6602,7 +6604,7 @@ class MapViewModel @Inject constructor(
             val clearStopRoutes = it.trackedBusLine == null || it.trackedBusLine == "*"
             val clearStopBuses = it.trackedBusLine == null
             it.copy(
-                selected = null, placesHere = emptyList(), reviews = emptyList(), reviewsLoading = false, reviewsFound = 0, loadingDetails = false,
+                selected = null, centerZoom = null, placesHere = emptyList(), reviews = emptyList(), reviewsLoading = false, reviewsFound = 0, loadingDetails = false,
                 routes = emptyList(), activeRoute = null, directionsOpen = false, flockOnRoute = emptyList(),
                 transit = emptyList(), transitLoading = false,
                 showSteps = false, previewStepIndex = null,
@@ -6890,6 +6892,7 @@ class MapViewModel @Inject constructor(
                 tapUnlinkedFor = null,
                 results = emptyList(),
                 center = location,
+                centerZoom = null,
                 placesHere = emptyList(),
                 reviews = emptyList(),
                 // Clear any previous stop's departure board so it never lingers under a new POI.
@@ -7498,6 +7501,8 @@ class MapViewModel @Inject constructor(
         _state.update {
             it.copy(
                 selected = immediate,
+                center = location,
+                centerZoom = null,
                 results = emptyList(),
                 resultsCollapsed = false,
                 showSearchThisArea = false,
@@ -13246,6 +13251,7 @@ class MapViewModel @Inject constructor(
                 selected = placeholder,
                 results = emptyList(),
                 center = placeholder.location,
+                centerZoom = null,
                 placesHere = emptyList(),
                 reviews = emptyList(),
                 stopDepartures = initialBoard,
@@ -13410,6 +13416,7 @@ class MapViewModel @Inject constructor(
                 selected = place,
                 results = emptyList(),
                 center = place.location,
+                centerZoom = null,
                 placesHere = emptyList(),
                 reviews = emptyList(),
                 stopDepartures = null,
