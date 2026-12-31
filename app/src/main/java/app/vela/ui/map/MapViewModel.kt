@@ -9509,18 +9509,27 @@ class MapViewModel @Inject constructor(
     }
 
     private fun routeTransit(origin: LatLng, dest: LatLng, timeMode: Int = 0, timeEpochSec: Long? = null, etaKey: String? = null) {
+        fun stillWanted() = _state.value.directionsOpen && _state.value.travelMode == TravelMode.TRANSIT
+        routeJob?.cancel()
         _state.update { it.copy(routes = emptyList(), activeRoute = null, transit = emptyList(), transitLoading = true, transitPreview = null, status = null) }
         val prefer = _state.value.transitPrefer
         val routePref = _state.value.transitRoutePref
-        viewModelScope.launch {
-            val trips = transitTrips(origin, dest, timeMode, timeEpochSec, prefer, routePref)
+        routeJob = viewModelScope.launch {
+            val trips = try {
+                transitTrips(origin, dest, timeMode, timeEpochSec, prefer, routePref)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (!stillWanted()) return@launch
             _state.update {
-                if (it.travelMode != TravelMode.TRANSIT) it // user switched away mid-load
+                if (!it.directionsOpen || it.travelMode != TravelMode.TRANSIT) it // user backed out / switched away mid-load
                 // No trips is said in the sheet's transit list. No banner: it stayed over the search
                 // and the map after the sheet closed (issue #1132).
                 else it.copy(transit = trips, transitLoading = false)
             }
-            if (etaKey != null) {
+            if (etaKey != null && stillWanted()) {
                 trips.firstOrNull()?.durationText?.let { publishModeEta(etaKey, TravelMode.TRANSIT, transitChipText(it)) }
                 val s = _state.value
                 prefetchModeEtas(etaKey, origin, dest, s.directionsWaypoints.map { it.location }, s.avoidTolls, s.avoidHighways, s.avoidFerries, timeMode, timeEpochSec, except = TravelMode.TRANSIT)
@@ -9572,6 +9581,7 @@ class MapViewModel @Inject constructor(
         val missing = listOf(TravelMode.DRIVE, TravelMode.WALK, TravelMode.BICYCLE, TravelMode.TRANSIT)
             .filter { it != except && it !in known }
             .filter { it != TravelMode.TRANSIT || app.vela.core.data.RoutingPrefs.googleTraffic || googleOff() } // a Google page load, unless the planner answers
+            .filter { it != TravelMode.TRANSIT || !app.vela.ui.MemoryPressure.lowRam } // avoid speculative transit WebView OOM/stutter
             .filter { ModeEtaDials.on(it) } // a mode's dial can turn its prefetch off
         if (missing.isEmpty()) return
         modeEtaJob = viewModelScope.launch {

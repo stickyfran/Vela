@@ -8,6 +8,7 @@ import android.os.Looper
 import android.util.Log
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -85,7 +86,9 @@ abstract class HiddenWebView(
     protected open fun onReaped() {}
 
     /** Run [js] in the current page on the main thread (no-op when there is no view). */
-    protected suspend fun evaluate(js: String) = withContext(Dispatchers.Main) { webView?.evaluateJavascript(JsNames.of(js), null) }
+    protected suspend fun evaluate(js: String) = withContext(Dispatchers.Main) {
+        runCatching { webView?.evaluateJavascript(JsNames.of(js), null) }
+    }
 
     /** A page finished loading for the request [requestId]: evaluate the extractor for it. */
     protected abstract fun onPageFinished(view: WebView, url: String?, requestId: String)
@@ -94,7 +97,7 @@ abstract class HiddenWebView(
     protected suspend fun <T> session(block: suspend () -> T): T = mutex.withLock {
         cancelReap()
         try {
-            withContext(Dispatchers.Main) { webView?.onResume() }
+            withContext(Dispatchers.Main) { runCatching { webView?.onResume() } }
             block()
         } finally {
             withContext(NonCancellable + Dispatchers.Main) { runCatching { webView?.onPause() } }
@@ -133,7 +136,7 @@ abstract class HiddenWebView(
     protected suspend fun load(url: String, id: String) = withContext(Dispatchers.Main) {
         val wv = ensureWebView()
         currentId = id
-        wv.loadUrl(url)
+        runCatching { wv.loadUrl(url) }.onFailure { pending.remove(id)?.complete("") }
     }
 
     /** Whether request [id] is still waiting (a late poller for a dead request is a no-op). */
@@ -178,7 +181,15 @@ abstract class HiddenWebView(
             override fun onPageFinished(view: WebView?, url: String?) {
                 // Bake THIS page's request id in, so a late poller can only complete its own request.
                 // The parking page is nobody's page: finishing late, it must not be taken for the next request's.
-                if (view != null && url != "about:blank") this@HiddenWebView.onPageFinished(view, url, currentId)
+                if (view != null && view === webView && !url.isNullOrBlank() && url != "about:blank") {
+                    this@HiddenWebView.onPageFinished(view, url, currentId)
+                }
+            }
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                Log.w("VelaWeb", "$tag: WebView renderer gone (didCrash=${detail?.didCrash()})")
+                if (view === webView) reapNow(loadBlank = false)
+                else runCatching { view?.destroy() }
+                return true
             }
         }
         configure(wv)
@@ -203,11 +214,22 @@ abstract class HiddenWebView(
         reap = null
     }
 
+    private fun failPending() {
+        pending.keys.toList().forEach { id -> pending.remove(id)?.complete("") }
+    }
+
     /** Destroy the view now. Main thread only. The next fetch re-creates it. */
-    protected fun reapNow() {
-        if (webView != null) Log.d("VelaWeb", "$tag: view destroyed")
-        webView?.let { runCatching { it.loadUrl("about:blank"); it.destroy() } }
+    protected fun reapNow(loadBlank: Boolean = true) {
+        val wv = webView
+        if (wv != null) Log.d("VelaWeb", "$tag: view destroyed")
         webView = null
+        failPending()
         onReaped()
+        wv?.let {
+            runCatching {
+                if (loadBlank) it.loadUrl("about:blank")
+                it.destroy()
+            }
+        }
     }
 }

@@ -1,11 +1,14 @@
 package app.vela.web
 
 import android.content.Context
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import app.vela.core.data.google.parse.TransitParser
 import app.vela.core.model.LatLng
 import app.vela.core.model.TransitItinerary
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -33,6 +36,38 @@ class WebDirectionsFetcher @Inject constructor(
     @ApplicationContext context: Context,
 ) : HiddenWebView(context, "directions") {
 
+    @Volatile private var extractedId: String = ""
+    private var extractTask: Runnable? = null
+
+    private fun cancelExtract() {
+        extractTask?.let(main::removeCallbacks)
+        extractTask = null
+    }
+
+    override fun configure(view: WebView) {
+        // We only read window.APP_INITIALIZATION_STATE — never render map tiles or photos.
+        view.settings.loadsImagesAutomatically = false
+        view.settings.blockNetworkImage = true
+    }
+
+    override fun skipResource(request: WebResourceRequest): Boolean {
+        val url = request.url ?: return false
+        val host = url.host.orEmpty()
+        val path = url.path.orEmpty() + "?" + url.query.orEmpty()
+        if (SKIP_HOSTS.any { host == it || host.endsWith(".$it") }) return true
+        if (host.startsWith("khms") && host.endsWith(".google.com")) return true
+        if (SKIP_PATHS.any { path.contains(it) }) return true
+        val p = url.path.orEmpty().lowercase()
+        return p.endsWith(".png") || p.endsWith(".jpg") || p.endsWith(".jpeg") ||
+            p.endsWith(".webp") || p.endsWith(".gif") || p.endsWith(".woff2") ||
+            p.endsWith(".woff") || p.endsWith(".ttf")
+    }
+
+    override fun onReaped() {
+        cancelExtract()
+        extractedId = ""
+    }
+
     /** The transit results board for [origin]→[destination], or empty on any
      *  failure/timeout (the caller then offers drive/walk/bike instead).
      *  [timeMode] 0 = leave now, 1 = depart at, 2 = arrive by, 3 = last available; [timeEpochSec]
@@ -49,7 +84,13 @@ class WebDirectionsFetcher @Inject constructor(
         // 3 less walking. Measured on Google's own request: 3 cut every itinerary's walk to
         // 4-10 min, 2 moved the one-transfer trips ahead of the two-transfer ones.
         routePref: Int = 0,
-    ): List<TransitItinerary> = session { transitLocked(origin, destination, timeMode, timeEpochSec, prefer, routePref) }
+    ): List<TransitItinerary> = session {
+        try {
+            transitLocked(origin, destination, timeMode, timeEpochSec, prefer, routePref)
+        } finally {
+            cancelExtract()
+        }
+    }
 
     private suspend fun transitLocked(
         origin: LatLng,
@@ -59,6 +100,8 @@ class WebDirectionsFetcher @Inject constructor(
         prefer: Set<Int> = emptySet(),
         routePref: Int = 0,
     ): List<TransitItinerary> {
+        cancelExtract()
+        extractedId = ""
         // Google's transit data param. Now = the plain `!4m2!4m1!3e3`. For a scheduled time we insert
         // Google's time block `!2m3!6e{0=depart,1=arrive,2=last}!7e2!8j<unix-seconds>` before `!3e3`.
         // The `!4m` wrappers are DESCENDANT counts, so the inner group grows 4m1 → 4m5 (2m3+6e+7e+8j+3e3)
@@ -94,11 +137,22 @@ class WebDirectionsFetcher @Inject constructor(
             android.util.Log.d("VelaCapture", "TEND $id")
         }
         return if (raw.isNullOrEmpty()) emptyList()
-        else runCatching { TransitParser.parse(raw, origin, destination) }.getOrDefault(emptyList())
+        else withContext(Dispatchers.Default) {
+            runCatching { TransitParser.parse(raw, origin, destination) }.getOrDefault(emptyList())
+        }
     }
 
     override fun onPageFinished(view: WebView, url: String?, requestId: String) {
-        main.postDelayed({ view.evaluateJavascript(JsNames.of(extract(requestId)), null) }, SETTLE_MS)
+        if (requestId.isEmpty() || extractedId == requestId || !isPending(requestId)) return
+        extractedId = requestId
+        cancelExtract()
+        val task = Runnable {
+            if (view === webView && isPending(requestId)) {
+                runCatching { view.evaluateJavascript(JsNames.of(extract(requestId)), null) }
+            }
+        }
+        extractTask = task
+        main.postDelayed(task, SETTLE_MS)
     }
 
     /** The page's language: the app's (issue #674: names came back romanized for a Japanese
@@ -114,6 +168,12 @@ class WebDirectionsFetcher @Inject constructor(
         const val TOTAL_TIMEOUT_MS = 20_000L
         const val SETTLE_MS = 1_800L
 
+        private val SKIP_HOSTS = listOf(
+            "fonts.gstatic.com", "fonts.googleapis.com",
+            "googleusercontent.com", "streetviewpixels-pa.googleapis.com",
+        )
+        private val SKIP_PATHS = listOf("/maps/vt", "/maps/vt/", "/kh/", "/kh?")
+
         /** Pull the directions response string out of APP_INITIALIZATION_STATE —
          *  the `)]}'`-guarded array Google embeds under slot [3] (minified key).
          *  Two such strings live there: a ~1.7 KB stub and the real ~165 KB
@@ -122,6 +182,8 @@ class WebDirectionsFetcher @Inject constructor(
          *  page-finish, so we poll for up to ~7 s. */
         fun extract(id: String) = """
             (function(){
+              if (window.__velaExtractId === '$id') return;
+              window.__velaExtractId = '$id';
               var tries = 0;
               function findBest(){
                 var s = window.APP_INITIALIZATION_STATE, best = "";
@@ -134,6 +196,7 @@ class WebDirectionsFetcher @Inject constructor(
                 return best;
               }
               function attempt(){
+                if (window.__velaExtractId !== '$id') return;
                 var best = findBest();
                 if (best && best.length > 5000){ VelaBridge.onResult('$id', best.slice(0, 6000000)); return; }
                 if (tries++ < 12) setTimeout(attempt, 600);
