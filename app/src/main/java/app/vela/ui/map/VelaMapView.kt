@@ -7594,10 +7594,10 @@ PropertyFactory.iconPadding(2f),
         style.addSource(GeoJsonSource(TRANSIT_STOPS_SRC, GeoJsonOptions().withMaxZoom(18)))
         val stopSize = Expression.interpolate(
             Expression.linear(), Expression.zoom(),
-            Expression.stop(11f, 0.72f),
-            Expression.stop(13.5f, 0.85f),
-            Expression.stop(15f, 0.98f),
-            Expression.stop(17f, 1.15f),
+            Expression.stop(11f, 0.97f),
+            Expression.stop(13.5f, 1.15f),
+            Expression.stop(15f, 1.32f),
+            Expression.stop(17f, 1.55f),
         )
         style.addLayer(
             SymbolLayer(TRANSIT_STOPS_LAYER, TRANSIT_STOPS_SRC).apply {
@@ -7691,7 +7691,7 @@ PropertyFactory.iconPadding(2f),
                 PropertyFactory.lineWidth(
                     Expression.interpolate(
                         Expression.linear(), Expression.zoom(),
-                        Expression.stop(10f, 3.2f), Expression.stop(16f, 5.8f)
+                        Expression.stop(10f, 4.32f), Expression.stop(16f, 7.83f)
                     )
                 ),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -7704,7 +7704,7 @@ PropertyFactory.iconPadding(2f),
                 PropertyFactory.lineWidth(
                     Expression.interpolate(
                         Expression.linear(), Expression.zoom(),
-                        Expression.stop(10f, 2.2f), Expression.stop(16f, 4.2f)
+                        Expression.stop(10f, 2.97f), Expression.stop(16f, 5.67f)
                     )
                 ),
                 PropertyFactory.lineDasharray(arrayOf(0.1f, 1.8f)),
@@ -7729,7 +7729,7 @@ PropertyFactory.iconPadding(2f),
                 PropertyFactory.lineWidth(
                     Expression.interpolate(
                         Expression.linear(), Expression.zoom(),
-                        Expression.stop(10f, 4.0f), Expression.stop(16f, 6.5f)
+                        Expression.stop(10f, 5.4f), Expression.stop(16f, 8.78f)
                     )
                 ),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -7742,7 +7742,7 @@ PropertyFactory.iconPadding(2f),
                 PropertyFactory.lineWidth(
                     Expression.interpolate(
                         Expression.linear(), Expression.zoom(),
-                        Expression.stop(10f, 2.4f), Expression.stop(16f, 4.2f)
+                        Expression.stop(10f, 3.24f), Expression.stop(16f, 5.67f)
                     )
                 ),
                 PropertyFactory.lineDasharray(arrayOf(0.1f, 1.8f)),
@@ -9629,7 +9629,7 @@ private fun ensureTyTransitNetwork(style: Style, on: Boolean) {
                     PropertyFactory.lineWidth(
                         Expression.interpolate(
                             Expression.linear(), Expression.zoom(),
-                            Expression.stop(11f, 4.5f), Expression.stop(15f, 7.5f)
+                            Expression.stop(11f, 6.08f), Expression.stop(15f, 10.13f)
                         )
                     ),
                     PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -9643,7 +9643,7 @@ private fun ensureTyTransitNetwork(style: Style, on: Boolean) {
                     PropertyFactory.lineWidth(
                         Expression.interpolate(
                             Expression.linear(), Expression.zoom(),
-                            Expression.stop(11f, 3.0f), Expression.stop(15f, 5.0f)
+                            Expression.stop(11f, 4.05f), Expression.stop(15f, 6.75f)
                         )
                     ),
                     PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -9657,10 +9657,10 @@ private fun ensureTyTransitNetwork(style: Style, on: Boolean) {
                     PropertyFactory.symbolSpacing(180f),
                     PropertyFactory.textField(Expression.coalesce(Expression.get("line_name"), Expression.literal(""))),
                     PropertyFactory.textFont(arrayOf("Noto Sans Bold")),
-                    PropertyFactory.textSize(11.0f),
+                    PropertyFactory.textSize(14.85f),
                     PropertyFactory.textColor("#ffffff"),
                     PropertyFactory.textHaloColor(Expression.coalesce(Expression.get("color"), Expression.literal("#0072BC"))),
-                    PropertyFactory.textHaloWidth(2.5f),
+                    PropertyFactory.textHaloWidth(3.38f),
                     PropertyFactory.textKeepUpright(true),
                     PropertyFactory.textAllowOverlap(false),
                     PropertyFactory.textIgnorePlacement(false),
@@ -12982,17 +12982,17 @@ private fun transitStopSize(sc: Float): Expression {
     )
     return Expression.interpolate(
         Expression.linear(), Expression.zoom(),
-        Expression.stop(15f, bySize(0.78f, 1.3f)),
-        Expression.stop(17f, bySize(1.1f, 1.6f)),
-        Expression.stop(19f, bySize(1.4f, 1.8f)),
+        Expression.stop(15f, bySize(1.05f, 1.76f)),
+        Expression.stop(17f, bySize(1.49f, 2.16f)),
+        Expression.stop(19f, bySize(1.89f, 2.43f)),
     )
 }
 
 private fun osmStationSize(sc: Float): Expression = Expression.interpolate(
     Expression.linear(), Expression.zoom(),
-    Expression.stop(13f, 1.1f * sc),
-    Expression.stop(15f, 1.3f * sc),
-    Expression.stop(17f, 1.6f * sc),
+    Expression.stop(13f, 1.49f * sc),
+    Expression.stop(15f, 1.76f * sc),
+    Expression.stop(17f, 2.16f * sc),
 )
 
 private fun osmStationsFilter(covered: Boolean): Expression {
