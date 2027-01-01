@@ -341,24 +341,35 @@ way, over the map, with their pins, and tapping a pin picks that place as tappin
 Until a search has results, and while you choose a point on the map, your saved places and the lists
 you show on the map keep their pins, and tapping one picks it too;
 the search page's gray background goes away with its entry page. After a
-search from a view under 2.5 km tall, the camera stays where it is when enough results fall in
+search from a view under 6 km tall, the camera stays where it is when enough results fall in
 the visible part of the map: one for a name, three for a kind of place (`SearchKind`).
-Otherwise, when the first result is a country, a state, a city or a postal code, the map goes to
-it at that kind's own zoom (`areaZoom`), because Google sends an area with no bounds. Any other
-search frames those of its first 12 results that are near the area searched: within 40 km of
-you (or of the view's center when you are not in it), or within half the view's height when the
-view is larger, and any result within 25 km of one already framed (`ResultsFit`). A chain with a
-branch near you is framed there, and its branches in other cities wait in the list. A search
-with nothing near, such as a city typed by name, frames the result nearest that point and the
-ones around it.
+Otherwise, when the first result is a country, a state, a city or a postal code, the map moves to
+it at that kind's own zoom (`areaZoom`), including comma-separated international city addresses
+without digits or street words, because Google sends an area with no bounds. Any other search frames
+those of its first 12 results that are near the area searched: when at least 3 results sit within
+the local radius (`max(2.5 km, 1.5 * viewHeight)`) under 40 km, only that local cluster is framed;
+otherwise, everything within 40 km of you (or of the view's center when you are not in it), or
+within half the view's height when the view is larger, plus any result within 25 km of one already
+framed (`ResultsFit`). Cluster bounds fits cap at zoom 17, and a single result keeps your zoom when
+closer than 15.5. A chain with a branch near you is framed there, and its branches in other cities
+wait in the list. A search with nothing near, such as a city typed by name, frames the result
+nearest that point and the ones around it.
 
-A pin tapped on the map keeps the zoom whatever it is, as in Google Maps, and the map moves only
-when the pin would sit under the sheet, the side panel or the search bar, and only as far as it
-must (`ResultCamera`). A row tapped in the list flies the map to it at the browse zoom (15.5), or
-keeps the zoom when the map is already closer, because its place can be off screen. Settings >
-Search > "Zoom in on a tapped result" makes a tapped pin fly the same way. Closing the place, with Back, the X or a
-swipe, returns the map to the view the results had before it opened, also after tapping through
-several pins, unless you moved the map yourself while it was open.
+Short and medium moves (including zoom-only moves and zooming out to the city or country around
+you) ease directly (`easeCamera`) via `CameraMotion` instead of using MapLibre's parabolic fly-to
+zoom-out arc; only jumps beyond 2.5 km and 3.5x the larger viewport span fly with an arc.
+
+A pin or map feature tapped directly (search results, saved pins, transit stops, bike stations,
+ambient or open places, basemap POIs, house numbers, buildings, or long presses) keeps the zoom
+whatever it is, as in Google Maps, and the map eases only when the point would sit under the sheet,
+the side panel or the search bar, and only as far as it must (`ResultCamera`). Tapping clears any
+stale `centerZoom`, and closing a sheet compensates the camera center for the padding change so the
+map does not jump. A row tapped in the list and an area result move to the place at the browse zoom
+(15.5), or keep the zoom when the map is already closer (including in landscape), because its place
+can be off screen. Settings > Search > "Zoom in on a tapped result" makes a tapped pin zoom the
+same way. Closing the place, with Back, the X or a swipe, returns the map to the view the results
+had before it opened, also after tapping through several pins, unless you moved the map yourself
+while it was open.
 
 ### Open now
 

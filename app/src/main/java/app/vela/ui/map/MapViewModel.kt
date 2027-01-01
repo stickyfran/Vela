@@ -1938,7 +1938,7 @@ class MapViewModel @Inject constructor(
         routeJob?.cancel()
         _state.update {
             it.copy(
-                selected = base, center = base.location, placesHere = emptyList(), reviews = emptyList(),
+                selected = base, center = base.location, centerZoom = null, placesHere = emptyList(), reviews = emptyList(),
                 reviewsLoading = false, reviewsFound = 0, photosLoading = false, loadingDetails = false,
                 stopDepartures = null, stopDeparturesLoading = false, stopDeparturesFor = null,
                 directionsOpen = false, routes = emptyList(), activeRoute = null,
@@ -2415,7 +2415,7 @@ class MapViewModel @Inject constructor(
         routeJob?.cancel()
         _state.update {
             it.copy(
-                selected = base, center = base.location, placesHere = emptyList(), reviews = emptyList(),
+                selected = base, center = base.location, centerZoom = null, placesHere = emptyList(), reviews = emptyList(),
                 reviewsLoading = false, reviewsFound = 0, photosLoading = false, loadingDetails = false,
                 stopDepartures = null, stopDeparturesLoading = false, stopDeparturesFor = null,
                 // Same cohesion rule as selectPlace: a new destination closes the old chooser.
@@ -4257,7 +4257,7 @@ class MapViewModel @Inject constructor(
     fun selectPlace(p: Place, lookup: Boolean = true, frame: app.vela.core.search.OpenFarName.Frame? = null) {
         // A custom map's planned route, picked from the list: its line's own sheet.
         if (p.id.startsWith(ROUTE_ROW_ID)) {
-            shapeForRow(p)?.let { openShape(it, p.location); _state.update { s -> s.copy(center = p.location) } }
+            shapeForRow(p)?.let { openShape(it, p.location); _state.update { s -> s.copy(center = p.location, centerZoom = null) } }
             return
         }
         // A business that hides its address has no point to go to: never a stop, an end or Home.
@@ -5820,7 +5820,7 @@ class MapViewModel @Inject constructor(
         }
         _state.update {
             it.copy(
-                selected = null, placesHere = emptyList(), reviews = emptyList(), reviewsLoading = false, reviewsFound = 0, loadingDetails = false,
+                selected = null, centerZoom = null, placesHere = emptyList(), reviews = emptyList(), reviewsLoading = false, reviewsFound = 0, loadingDetails = false,
                 routes = emptyList(), activeRoute = null, directionsOpen = false, flockOnRoute = emptyList(),
                 transit = emptyList(), transitLoading = false,
                 showSteps = false, previewStepIndex = null,
@@ -6103,6 +6103,7 @@ class MapViewModel @Inject constructor(
                 tapUnlinkedFor = null,
                 results = emptyList(),
                 center = location,
+                centerZoom = null,
                 placesHere = emptyList(),
                 reviews = emptyList(),
                 // Clear any previous stop's departure board so it never lingers under a new POI.
@@ -6711,6 +6712,8 @@ class MapViewModel @Inject constructor(
         _state.update {
             it.copy(
                 selected = immediate,
+                center = location,
+                centerZoom = null,
                 results = emptyList(),
                 resultsCollapsed = false,
                 showSearchThisArea = false,
@@ -12149,6 +12152,7 @@ class MapViewModel @Inject constructor(
                 selected = placeholder,
                 results = emptyList(),
                 center = placeholder.location,
+                centerZoom = null,
                 placesHere = emptyList(),
                 reviews = emptyList(),
                 stopDepartures = null,
@@ -12189,6 +12193,7 @@ class MapViewModel @Inject constructor(
                 selected = place,
                 results = emptyList(),
                 center = place.location,
+                centerZoom = null,
                 placesHere = emptyList(),
                 reviews = emptyList(),
                 stopDepartures = null,

@@ -77,7 +77,7 @@ private const val ROUTE_SRC = "vela-route-src"
 // depends on what was searched (the caller says, `holdViewMinHits`): a NAME ("Safeway") needs
 // one, since the place asked for is on screen; a KIND of place ("food") needs three, since one
 // cafe in view is no reason to hide the ten just outside it.
-private const val HOLD_VIEW_SPAN_M = 2_500.0
+private const val HOLD_VIEW_SPAN_M = 6_000.0
 internal const val HOLD_VIEW_HITS_NAME = 1
 internal const val HOLD_VIEW_HITS_KIND = 3
 private const val ROUTE_LAYER = MapLayerOrder.ROUTE
@@ -843,6 +843,25 @@ private fun flightCb() = object : org.maplibre.android.maps.MapLibreMap.Cancelab
     override fun onCancel() { if (flightDepth[0] > 0) flightDepth[0]-- }
 }
 
+private fun flyOrEase(
+    map: MapLibreMap,
+    target: LatLng,
+    targetZoom: Double,
+    screenMinDp: Double,
+    update: org.maplibre.android.camera.CameraUpdate,
+    callback: MapLibreMap.CancelableCallback,
+) {
+    val cp = map.cameraPosition
+    val from = cp.target?.let { LatLng(it.latitude, it.longitude) }
+    val motion = if (from == null) {
+        app.vela.core.util.CameraMotion.Plan(fly = false, durationMs = 500)
+    } else {
+        app.vela.core.util.CameraMotion.plan(from, cp.zoom, target, targetZoom, screenMinDp)
+    }
+    if (motion.fly) map.animateCamera(update, motion.durationMs, callback)
+    else map.easeCamera(update, motion.durationMs, callback)
+}
+
 // The painted-roads test dial's own client (Overpass or `debug.vela.paintUrl`, never Google). One
 // per process, built on the first fetch: a client per style load sets up TLS on the main thread at
 // every theme flip, for a dial that is off outside a developer's phone.
@@ -1118,7 +1137,9 @@ fun VelaMapView(
     // The results are the same when they would frame the same (a fuel price may land later).
     val resultCam = remember { ResultCamera<MapMarker> { a, b -> markerFitKey(a) == markerFitKey(b) } }
     val savedPinTap = rememberUpdatedState(onSavedPinTap)
+    val savedPinsNow = rememberUpdatedState(savedPins)
     val ambientTap = rememberUpdatedState(onAmbientTap)
+    val ambientPoisNow = rememberUpdatedState(ambientPois)
     val transitStopTap = rememberUpdatedState(onTransitStopTap)
     val transitStopsNow = rememberUpdatedState(transitStops)
     val bikeStationTap = rememberUpdatedState(onBikeStationTap)
@@ -1591,6 +1612,8 @@ fun VelaMapView(
     val startFramed = remember { openZoom != null && cameraTarget != null }
     var lastCameraTarget by remember { mutableStateOf<LatLng?>(if (startFramed) cameraTarget else null) }
     var lastInsetPx by remember { mutableStateOf(if (startFramed) 0 else -1) }
+    var lastBottomInsetPx by remember { mutableStateOf(0) }
+    var lastLeftInsetPx by remember { mutableStateOf(0) }
     var lastFittedRouteKey by remember { mutableStateOf<Int?>(null) }
     var lastFittedTransitKey by remember { mutableStateOf<Int?>(null) }
     // Whole-trip coords for the chooser fit; during transit NAV the fit narrows to the guided
@@ -4741,7 +4764,9 @@ fun VelaMapView(
                     val savedHit = map.queryRenderedFeatures(RectF(p.x - r, p.y - r, p.x + r, p.y + r), SAVED_LAYER)
                         .filter { it.hasProperty(SAVED_INDEX_PROP) }.minByOrNull(::screenDist2)
                     if (savedHit != null) {
-                        savedPinTap.value(savedHit.getNumberProperty(SAVED_INDEX_PROP).toInt())
+                        val i = savedHit.getNumberProperty(SAVED_INDEX_PROP).toInt()
+                        savedPinsNow.value.getOrNull(i)?.let { resultCam.tapped(map, LatLng(it.lat, it.lng)) }
+                        savedPinTap.value(i)
                         return@handleTap true
                     }
                     // A canonical GTFS stop icon (Transitous layer): opens the stop's board directly
@@ -4815,15 +4840,17 @@ fun VelaMapView(
                     ) {
                         val key = bikeHit.getStringProperty(BikeShareMapLayer.KEY_PROP)
                         bikeStationsNow.value.firstOrNull { it.key == key }
-                            ?.let { st -> bikeStationTap.value(st); return@handleTap true }
+                            ?.let { st -> resultCam.tapped(map, LatLng(st.lat, st.lon)); bikeStationTap.value(st); return@handleTap true }
                     }
                     if (gtfsStop != null && (business == null || screenDist2(gtfsStop) < screenDist2(business))) {
                         transitStopsNow.value.getOrNull(gtfsStop.getNumberProperty(TRANSIT_STOP_INDEX_PROP).toInt())
-                            ?.let { st -> transitStopTap.value(st); return@handleTap true }
+                            ?.let { st -> resultCam.tapped(map, LatLng(st.lat, st.lon)); transitStopTap.value(st); return@handleTap true }
                     }
                     // The BUSINESS pick: ambient vs basemap POI by distance to the finger (see above).
                     if (amb != null && (hit == null || screenDist2(amb) <= screenDist2(hit))) {
-                        ambientTap.value(amb.getNumberProperty(AMBIENT_INDEX_PROP).toInt())
+                        val i = amb.getNumberProperty(AMBIENT_INDEX_PROP).toInt()
+                        ambientPoisNow.value.getOrNull(i)?.let { resultCam.tapped(map, it.location) }
+                        ambientTap.value(i)
                         return@handleTap true
                     }
                     if (hit != null && hit.hasProperty("src") && hit.getStringProperty("src") == "overture") {
@@ -4848,6 +4875,7 @@ fun VelaMapView(
                             // open/closed offline; the raw string when the syntax is exotic.
                             hours = app.vela.core.util.OsmHours.lines(prop("hours")),
                         )
+                        resultCam.tapped(map, place.location)
                         openPlaceTap.value(place)
                         return@handleTap true
                     }
@@ -4857,7 +4885,9 @@ fun VelaMapView(
                         // onPoiTap whether it's a transit stop, so it can resolve to the STOP rather than
                         // the road junction its intersection-name would otherwise search to (issue #71).
                         val kind = hit.getStringProperty("subclass") ?: hit.getStringProperty("class")
-                        poiTap.value(nameOf(hit)!!, LatLng(pt.latitude(), pt.longitude()), kind)
+                        val loc = LatLng(pt.latitude(), pt.longitude())
+                        resultCam.tapped(map, loc)
+                        poiTap.value(nameOf(hit)!!, loc, kind)
                         return@handleTap true
                     }
                     val box = RectF(p.x - r, p.y - r, p.x + r, p.y + r)
@@ -4882,6 +4912,8 @@ fun VelaMapView(
                             addrHit.hasProperty("number") -> addrHit.getStringProperty("number")
                             else -> null
                         }
+                        val loc = LatLng(pt.latitude(), pt.longitude())
+                        resultCam.tapped(map, loc)
                         if (!num.isNullOrBlank()) {
                             // The map's OWN street at this label (issue #231): Google's reverse
                             // geocode snaps to the nearest ADDRESSABLE point, which around corners
@@ -4889,9 +4921,9 @@ fun VelaMapView(
                             // onto a street the point isn't on. Hand the VM the nearest tile
                             // street so it can veto a mismatched geocode street.
                             val street = nearestStreetName(map, pt.latitude(), pt.longitude())
-                            addrLabelTap.value(num, LatLng(pt.latitude(), pt.longitude()), street)
+                            addrLabelTap.value(num, loc, street)
                         } else {
-                            longPress.value(LatLng(pt.latitude(), pt.longitude()))
+                            longPress.value(loc)
                         }
                         return@handleTap true
                     }
@@ -4899,7 +4931,9 @@ fun VelaMapView(
                     // gym, an unnamed park/playground, …) used to be a dead tap.
                     // Reverse-geocode the spot to a pin + address, like a long-press.
                     if (feats.any { it.geometry() is Point && it.hasProperty("class") }) {
-                        longPress.value(LatLng(tapped.latitude, tapped.longitude))
+                        val loc = LatLng(tapped.latitude, tapped.longitude)
+                        resultCam.tapped(map, loc)
+                        longPress.value(loc)
                         return@handleTap true
                     }
                     // A tapped BUILDING footprint — OSM basemap fill (`building`/`building-3d`) or the
@@ -4923,7 +4957,9 @@ fun VelaMapView(
                         (map.style?.layers?.asSequence()?.map { it.id }?.filter { it.startsWith("vela-ovl-") }
                             ?: emptySequence())).toList().toTypedArray()
                     if (map.queryRenderedFeatures(box, *bldgLayers).isNotEmpty()) {
-                        longPress.value(LatLng(tapped.latitude, tapped.longitude))
+                        val loc = LatLng(tapped.latitude, tapped.longitude)
+                        resultCam.tapped(map, loc)
+                        longPress.value(loc)
                         return@handleTap true
                     }
                     false
@@ -5549,7 +5585,9 @@ fun VelaMapView(
                 reportScale()
                 // Press-and-hold anywhere → drop a pin and reverse-geocode it.
                 map.addOnMapLongClickListener { p ->
-                    longPress.value(LatLng(p.latitude, p.longitude))
+                    val loc = LatLng(p.latitude, p.longitude)
+                    resultCam.tapped(map, loc)
+                    longPress.value(loc)
                     true
                 }
                 // D-pad control seam (docs/dpad.md): key-driven pan/zoom/select reuses the
@@ -6117,11 +6155,33 @@ fun VelaMapView(
             // shrinks to 0 (sheet closed) we must NOT null lastCameraTarget — doing so let the
             // else-branch below re-center on the now-stale cameraTarget at a zoomed-out level,
             // yanking the map back to the tapped place and zooming out after you'd panned away.
-            val grew = insetKey > lastInsetPx
+            val firstInit = lastInsetPx < 0
+            val grew = firstInit || cameraBottomInsetPx > lastBottomInsetPx || cameraLeftInsetPx > lastLeftInsetPx
+            val shrank = !firstInit && !grew && (cameraBottomInsetPx < lastBottomInsetPx || cameraLeftInsetPx < lastLeftInsetPx)
             lastInsetPx = insetKey
+            lastBottomInsetPx = cameraBottomInsetPx
+            lastLeftInsetPx = cameraLeftInsetPx
             // While Street View owns the camera padding (top inset), don't clobber it here -
             // the SV close path restores the sheet padding itself.
-            if (svPose == null) map.setPadding(cameraLeftInsetPx, 0, 0, cameraBottomInsetPx)
+            if (svPose == null) {
+                val cBefore = if (shrank && !navMode && !driveFollowing) map.cameraPosition.target else null
+                val ptBefore = cBefore?.let { runCatching { map.projection.toScreenLocation(it) }.getOrNull() }
+                map.setPadding(cameraLeftInsetPx, 0, 0, cameraBottomInsetPx)
+                if (cBefore != null && ptBefore != null) {
+                    runCatching {
+                        val ptAfter = map.projection.toScreenLocation(cBefore)
+                        val sx = ptAfter.x - ptBefore.x
+                        val sy = ptAfter.y - ptBefore.y
+                        if (kotlin.math.hypot(sx, sy) > 0.5f) {
+                            map.moveCamera(
+                                CameraUpdateFactory.newLatLng(
+                                    map.projection.fromScreenLocation(android.graphics.PointF(ptAfter.x + sx, ptAfter.y + sy))
+                                )
+                            )
+                        }
+                    }
+                }
+            }
             // Not while a route is up: the route fit re-frames for the new inset itself, and a
             // nulled target made the NEXT frame fly to the selected place, canceling that fit
             // (the chooser's "Compare routes" swap landed zoomed in on the destination, 2026-09-17).
@@ -6138,6 +6198,7 @@ fun VelaMapView(
             val cp = map.cameraPosition
             cp.target?.let { t -> ResultCamera.View(t.latitude, t.longitude, cp.zoom, cp.bearing, cp.tilt) }
         }
+        val screenMinDp = (minOf(map.width, map.height) / density.density).toDouble().coerceAtLeast(100.0)
         when {
             // A recenter TAP always wins — even if we're already on the target (the
             // `target != lastCameraTarget` guard below used to swallow it after a manual pan) or a
@@ -6180,7 +6241,7 @@ fun VelaMapView(
                         browseZoomGoal[0] = zoom
                     } else {
                         flightDepth[0]++
-                        map.animateCamera(CameraUpdateFactory.newLatLngZoom(MLLatLng(t.lat, t.lng), zoom), 500, flightCb())
+                        flyOrEase(map, t, zoom, screenMinDp, CameraUpdateFactory.newLatLngZoom(MLLatLng(t.lat, t.lng), zoom), flightCb())
                     }
                 }
             }
@@ -6325,14 +6386,23 @@ fun VelaMapView(
                         if (huge) {
                             val end = routePolyline.last()
                             flightDepth[0]++
-                            map.animateCamera(
-                                CameraUpdateFactory.newLatLngZoom(MLLatLng(end.lat, end.lng), 9.0), 800, flightCb(),
+                            flyOrEase(
+                                map, end, 9.0, screenMinDp,
+                                CameraUpdateFactory.newLatLngZoom(MLLatLng(end.lat, end.lng), 9.0), flightCb(),
                             )
                             return@runCatching
                         }
+                        val mid = LatLng((bounds.latitudeSouth + bounds.latitudeNorth) / 2.0, (bounds.longitudeWest + bounds.longitudeEast) / 2.0)
+                        val visWdp = ((map.width - fp[0] - fp[2]) / density.density).toDouble().coerceAtLeast(48.0)
+                        val visHdp = ((map.height - fp[1] - fp[3]) / density.density).toDouble().coerceAtLeast(48.0)
+                        val fitZ = app.vela.core.search.OpenFarName.extentZoom(
+                            app.vela.core.model.LatLngBounds(bounds.latitudeSouth, bounds.longitudeWest, bounds.latitudeNorth, bounds.longitudeEast),
+                            visWdp, visHdp,
+                        ) ?: 13.0
                         flightDepth[0]++
-                        map.animateCamera(
-                            CameraUpdateFactory.newLatLngBounds(bounds, fp[0], fp[1], fp[2], fp[3]), 800, flightCb(),
+                        flyOrEase(
+                            map, mid, fitZ, screenMinDp,
+                            CameraUpdateFactory.newLatLngBounds(bounds, fp[0], fp[1], fp[2], fp[3]), flightCb(),
                         )
                     }
                 }
@@ -6348,10 +6418,19 @@ fun VelaMapView(
                 val builder = MLLatLngBounds.Builder()
                 transitFitCoords.forEach { builder.include(MLLatLng(it.lat, it.lng)) }
                 val fp = fitPaddingBeside(map.width.toInt(), map.height.toInt(), cameraLeftInsetPx, cameraTopInsetPx, cameraBottomInsetPx, 140, mapButtonsPx)
+                val tBounds = builder.build()
+                val mid = LatLng((tBounds.latitudeSouth + tBounds.latitudeNorth) / 2.0, (tBounds.longitudeWest + tBounds.longitudeEast) / 2.0)
+                val visWdp = ((map.width - fp[0] - fp[2]) / density.density).toDouble().coerceAtLeast(48.0)
+                val visHdp = ((map.height - fp[1] - fp[3]) / density.density).toDouble().coerceAtLeast(48.0)
+                val fitZ = app.vela.core.search.OpenFarName.extentZoom(
+                    app.vela.core.model.LatLngBounds(tBounds.latitudeSouth, tBounds.longitudeWest, tBounds.latitudeNorth, tBounds.longitudeEast),
+                    visWdp, visHdp,
+                ) ?: 13.0
                 runCatching {
                     flightDepth[0]++
-                    map.animateCamera(
-                        CameraUpdateFactory.newLatLngBounds(builder.build(), fp[0], fp[1], fp[2], fp[3]), 800, flightCb(),
+                    flyOrEase(
+                        map, mid, fitZ, screenMinDp,
+                        CameraUpdateFactory.newLatLngBounds(tBounds, fp[0], fp[1], fp[2], fp[3]), flightCb(),
                     )
                 }
             }
@@ -6360,7 +6439,8 @@ fun VelaMapView(
                 // The results are framed already: the view they had is the one coming back.
                 if (frameMarkers) lastFittedMarkersKey = markerFitKey(markers)
                 flightDepth[0]++
-                map.animateCamera(
+                flyOrEase(
+                    map, LatLng(resultsView.lat, resultsView.lng), resultsView.zoom, screenMinDp,
                     CameraUpdateFactory.newCameraPosition(
                         CameraPosition.Builder(map.cameraPosition)
                             .target(MLLatLng(resultsView.lat, resultsView.lng))
@@ -6391,7 +6471,7 @@ fun VelaMapView(
                     val visibleBottom = map.height - cameraBottomInsetPx
                     val inside = markers.count { m ->
                         val pt = map.projection.toScreenLocation(MLLatLng(m.location.lat, m.location.lng))
-                        pt.x >= 0f && pt.x <= map.width && pt.y >= 0f && pt.y <= visibleBottom
+                        pt.x >= cameraLeftInsetPx && pt.x <= map.width && pt.y >= 0f && pt.y <= visibleBottom
                     }
                     inside >= minOf(holdViewMinHits, markers.size)
                 }
@@ -6401,7 +6481,11 @@ fun VelaMapView(
                     // framed at its own zoom. The cluster fit below put a country at street level
                     // in its middle, with the hotels Google pads the list with.
                     flightDepth[0]++
-                    map.animateCamera(CameraUpdateFactory.newLatLngZoom(MLLatLng(lead.location.lat, lead.location.lng), lead.areaZoom), 700, flightCb())
+                    flyOrEase(
+                        map, lead.location, lead.areaZoom, screenMinDp,
+                        CameraUpdateFactory.newLatLngZoom(MLLatLng(lead.location.lat, lead.location.lng), lead.areaZoom),
+                        flightCb(),
+                    )
                 } else if (!holdView) {
                 // Frame the result CLUSTER, not every last pin: a single stray hit hundreds of
                 // miles away (Google pads sparse local searches with far matches) used to zoom
@@ -6415,11 +6499,15 @@ fun VelaMapView(
                 val cluster = if (vr == null) ResultsFit.list(pts)
                 else ResultsFit.search(pts, myLocation, vr.latitudeSouth, vr.longitudeWest, vr.latitudeNorth, vr.longitudeEast)
                 if (cluster.size == 1) {
+                    val pt = cluster[0]
+                    val cp = map.cameraPosition
+                    val from = cp.target?.let { LatLng(it.latitude, it.longitude) }
+                    val isFly = from != null && app.vela.core.util.CameraMotion.plan(from, cp.zoom, pt, browseZoom(), screenMinDp).fly
+                    val singleZoom = app.vela.core.util.CameraMotion.focusZoom(cp.zoom, browseZoom(), null, sheetVisible = true, fly = isFly)
                     flightDepth[0]++
-                    map.animateCamera(
-                        CameraUpdateFactory.newLatLngZoom(
-                            MLLatLng(cluster[0].lat, cluster[0].lng), 15.0,
-                        ),
+                    flyOrEase(
+                        map, pt, singleZoom, screenMinDp,
+                        CameraUpdateFactory.newLatLngZoom(MLLatLng(pt.lat, pt.lng), singleZoom),
                         flightCb(),
                     )
                 } else {
@@ -6427,9 +6515,29 @@ fun VelaMapView(
                     cluster.forEach { builder.include(MLLatLng(it.lat, it.lng)) }
                     // Keep the cluster above the results sheet (peek covers the bottom half).
                     val fp = fitPaddingBeside(map.width.toInt(), map.height.toInt(), cameraLeftInsetPx, 0, cameraBottomInsetPx, 160, mapButtonsPx)
+                    val mid = app.vela.core.util.CameraMotion.clusterCenter(cluster)
+                    val visWdp = ((map.width - fp[0] - fp[2]) / density.density).toDouble().coerceAtLeast(48.0)
+                    val visHdp = ((map.height - fp[1] - fp[3]) / density.density).toDouble().coerceAtLeast(48.0)
+                    val fitZoom = app.vela.core.util.CameraMotion.clusterExtentZoom(cluster, visWdp, visHdp)
                     runCatching {
                         flightDepth[0]++
-                        map.animateCamera(CameraUpdateFactory.newLatLngBounds(builder.build(), fp[0], fp[1], fp[2], fp[3]), 700, flightCb())
+                        if (fitZoom == null || fitZoom > app.vela.core.util.CameraMotion.MAX_SEARCH_FIT_ZOOM) {
+                            val cp = map.cameraPosition
+                            val from = cp.target?.let { LatLng(it.latitude, it.longitude) }
+                            val isFly = from != null && app.vela.core.util.CameraMotion.plan(from, cp.zoom, mid, app.vela.core.util.CameraMotion.MAX_SEARCH_FIT_ZOOM, screenMinDp).fly
+                            val z = app.vela.core.util.CameraMotion.focusZoom(cp.zoom, app.vela.core.util.CameraMotion.MAX_SEARCH_FIT_ZOOM, null, sheetVisible = true, fly = isFly)
+                            flyOrEase(
+                                map, mid, z, screenMinDp,
+                                CameraUpdateFactory.newLatLngZoom(MLLatLng(mid.lat, mid.lng), z),
+                                flightCb(),
+                            )
+                        } else {
+                            flyOrEase(
+                                map, mid, fitZoom, screenMinDp,
+                                CameraUpdateFactory.newLatLngBounds(builder.build(), fp[0], fp[1], fp[2], fp[3]),
+                                flightCb(),
+                            )
+                        }
                     }
                 }
                 }
@@ -6479,14 +6587,19 @@ fun VelaMapView(
                         // bigger POI cap) - searching a dense city hitched on arrival while all of it
                         // loaded (user 2026-07-17, London). At 15.5 arrival is roads+labels+POIs;
                         // buildings are one pinch away. Matches the locate-me fly (also 15.5).
-                        val base = cameraTargetZoom ?: if (cameraBottomInsetPx > 0) browseZoom() else browseZoomWide()
+                        val sheetInset = cameraBottomInsetPx > 0 || cameraLeftInsetPx > 0
+                        val base = cameraTargetZoom ?: if (sheetInset) browseZoom() else browseZoomWide()
                         // Focusing a place never zooms OUT (issue #636): tapping through places at
                         // street zoom used to drop the map to 15.5 on every tap, where the places
                         // being tapped through no longer draw. Farther out than 15.5 it still flies
                         // in; a link's own zoom still wins.
-                        val zoom = if (cameraTargetZoom == null && cameraBottomInsetPx > 0) maxOf(base, map.cameraPosition.zoom.coerceAtMost(19.0)) else base
+                        val cp = map.cameraPosition
+                        val from = cp.target?.let { LatLng(it.latitude, it.longitude) }
+                        val isFly = from != null && app.vela.core.util.CameraMotion.plan(from, cp.zoom, target, base, screenMinDp).fly
+                        val zoom = app.vela.core.util.CameraMotion.focusZoom(cp.zoom, base, cameraTargetZoom, sheetVisible = sheetInset, fly = isFly)
                         flightDepth[0]++
-                        map.animateCamera(
+                        flyOrEase(
+                            map, target, zoom, screenMinDp,
                             CameraUpdateFactory.newLatLngZoom(MLLatLng(target.lat, target.lng), zoom), flightCb(),
                         )
                     }

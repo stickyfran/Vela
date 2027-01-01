@@ -19,9 +19,27 @@ fun Place.areaZoom(): Double? {
     return when {
         a.isEmpty() -> COUNTRY_ZOOM
         a.none { it.isDigit() } && ',' !in a -> CITY_ZOOM
+        a.none { it.isDigit() } -> {
+            val parts = a.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size in 2..3 && !looksLikeStreet(name.trim()) && !looksLikeStreet(parts.first())) CITY_ZOOM
+            else null
+        }
         else -> null
     }
 }
+
+private val STREET_PREFIX = Regex(
+    """^(?:c/|(?:av\.?|avenida|calle|pasaje|pje\.?|diag\.?|diagonal|ruta|bulevar|bv\.?|blvd\.?|rua|estrada|rue|via|corso|viale|camino|carretera|autopista|autov[ií]a|road|rd\.?|street|avenue|highway|hwy\.?)(?=\s|$))""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val STREET_SUFFIX = Regex(
+    """\b(st\.?|street|ave\.?|avenue|rd\.?|road|blvd\.?|boulevard|dr\.?|drive|ln\.?|lane|ct\.?|court|pl\.?|place|way|pkwy\.?|parkway|hwy\.?|highway|cir\.?|circle|ter\.?|terrace|strasse|stra[sß]e|str\.?|weg|allee)$""",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun looksLikeStreet(s: String): Boolean =
+    STREET_PREFIX.containsMatchIn(s) || STREET_SUFFIX.containsMatchIn(s)
 
 /**
  * Whether a search result is an area or a street address rather than a business: no category (or

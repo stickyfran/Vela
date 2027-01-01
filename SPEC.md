@@ -7032,34 +7032,52 @@ when the feature ids match. Two requests at most.
   queries and keys (`isChipQuery`), so a chip switched off is still a category when typed.
 - The camera frames the first `SEARCH_FIT_LEAD` (12) results of a search around the area
   searched (`ResultsFit.search`, issue #1030). The anchor is the user's fix when it is inside the
-  view, else the view's center. Every result within `NEAR_M` (40 km) or half the view's height of
-  the anchor, whichever is more, is framed; with none there, the result nearest the anchor is.
-  A result within `LINK_M` (25 km) of a framed one is framed too, repeated until none joins. A
-  chain's branches in other cities stay in the list and off the frame, however many there are,
-  while a city named in the query is framed whole, and a stray match far from it is not.
+  view, else the view's center. When at least `LOCAL_MIN_HITS` (3) results already sit within the
+  local radius (`max(2.5 km, 1.5 * viewHeight)`) and that radius is smaller than `NEAR_M` (40 km),
+  only the local cluster is framed (with link distance `0.6 * localRadius`), so a dense local
+  search does not zoom out across the metro. Otherwise, every result within `NEAR_M` (40 km) or
+  half the view's height of the anchor, whichever is more, is framed; with none there, the result
+  nearest the anchor is. A result within `LINK_M` (25 km) of a framed one is framed too, repeated
+  until none joins. A chain's branches in other cities stay in the list and off the frame, however
+  many there are, while a city named in the query is framed whole, and a stray match far from it
+  is not. Cluster bounds fits cap at `CameraMotion.MAX_SEARCH_FIT_ZOOM` (17.0), and a single-point
+  cluster keeps the current zoom when closer than `browseZoom` (15.5) instead of zooming out to 15.0.
 - An open list or custom map frames all its places by its own middle (`ResultsFit.list`): pins
   are median-centered, and outliers past 4 times the median spread (minimum 40 km) are dropped.
 - The fit consumes `lastCameraTarget`, or the recenter branch re-fires on the stale center.
-- A search from a close zoom holds its view: no fit under `HOLD_VIEW_SPAN_M` (2.5 km) with at
+- A search from a close zoom holds its view: no fit under `HOLD_VIEW_SPAN_M` (6 km) with at
   least `HOLD_VIEW_HITS_NAME` (1, a name: `SearchKind.isName`) or `HOLD_VIEW_HITS_KIND` (3)
-  results in the visible strip.
-- Opening a place flies to it at `browseZoom` (15.5, a dial) or the current zoom, whichever is
-  closer; it never zooms out. A link's own zoom (`geo:...?z=`, `/@...,15z`) wins. An area result
-  frames by its kind, opened or leading a results list (`Place.areaZoom`, carried on
+  results in the visible strip (respecting both `cameraBottomInsetPx` and `cameraLeftInsetPx`).
+- Camera transitions choose between direct easing (`easeCamera`) and MapLibre's parabolic fly-to
+  (`animateCamera`) via `CameraMotion.plan`. Moves shorter than `MIN_FLY_DISTANCE_M` (2.5 km) or
+  within `FLY_VIEWPORT_MULT` (3.5x) of the larger viewport span (including zoom-only moves and
+  zooming out to an enclosing city or country) ease directly so there is no zoom-out-and-back-in
+  overshoot. Long jumps beyond that threshold use a smooth fly-to arc scaled between 800 ms and
+  1400 ms.
+- Opening a place flies or eases to it at `browseZoom` (15.5, a dial) or the current zoom,
+  whichever is closer, whenever the place sheet or landscape side panel is up and the move is not
+  a long fly; it never zooms out. A link's own zoom (`geo:...?z=`, `/@...,15z`) wins. Tapping a
+  place, POI, transit stop, bike station, saved pin, house number, or dropped pin clears any stale
+  `centerZoom` from an earlier search or link. When a sheet or side panel shrinks or closes,
+  `VelaMapView` compensates the camera center for the padding delta so the map does not jump. An
+  area result frames by its kind, opened or leading a results list (`Place.areaZoom`, carried on
   `MapMarker.areaZoom` for the results fit; issue #752): the keyless search answers a country, a
   state, a county, a city or a postal code with no bounds, so an entry with no category and no
-  rating and no address at all is a country or a state (6.5), one whose address is only its
-  region is a city or a county (11.5), and "Postal code" is 13. Anything else is a place. An area
-  that a search without Google opens on its own is framed by its box instead (Without Google).
-- A result pin tapped on the map keeps the zoom, as in Google Maps, unless Settings > Search >
-  "Zoom in on a tapped result" is on (`ResultTapZoom`, pref `result_tap_zoom`, off). The map pans only until
+  rating and no address at all is a country or a state (6.5), one whose digit-free address is a
+  region name or 2-3 comma-separated region parts (excluding street prefixes and suffixes) is a
+  city or a county (11.5), and "Postal code" is 13. Anything else is a place. An area that a search
+  without Google opens on its own is framed by its box instead (Without Google).
+- A pin tapped on the map (result pin, saved pin, transit stop, bike station, ambient or open
+  place, basemap POI, house number, unnamed POI, building, or long press) keeps the zoom whatever
+  it is, as in Google Maps, unless Settings > Search > "Zoom in on a tapped result" is on
+  (`ResultTapZoom`, pref `result_tap_zoom`, off). The map eases (`easeCamera`, 320 ms) only until
   the pin's point is inside `ResultCamera.clearBox`: `SIDE_DP` (32 dp) in from the sides and the
   side panel, `BOTTOM_DP` (24 dp) above the sheet's inset, and `TOP_DP` (120 dp: the search bar
   and the pin's own height) under the status bar, `TOP_LAND_DP` (56 dp) in landscape, where the
   panel takes the bar's place. A pin already inside does not move. The sheet's camera padding
   keeps the camera's center and so moves the map by itself; `ResultCamera.Tap.reveal` takes that
   move back in the same pass, against the screen as the tap saw it. A row tapped in the list and
-  an area result fly as above, since a row's place can be off screen.
+  an area result move as above, since a row's place can be off screen.
 - Closing a place opened from a results list (Back, the X or a swipe) returns the camera to the
   center, zoom, bearing and tilt the results had just before it opened (`ResultCamera.pass`).
   Places tapped through one after another return to the view from before the first. The camera

@@ -27,14 +27,27 @@ internal object ResultsFit {
     /** A result this close to a framed one is framed too. */
     const val LINK_M = 25_000.0
 
+    /** Minimum reach around the anchor when several results already sit close to the searched view. */
+    const val LOCAL_MIN_M = 2_500.0
+
+    /** Multiplier over viewport height defining the local cluster radius. */
+    const val LOCAL_VIEW_MULT = 1.5
+
+    /** Minimum hits within the local radius before switching from metro framing to local framing. */
+    const val LOCAL_MIN_HITS = 3
+
     /** The results among [pts] that a search's camera frames, for a search made over the view
      *  [south], [west], [north], [east] with the user at [me] (null without a fix). */
     fun search(pts: List<LatLng>, me: LatLng?, south: Double, west: Double, north: Double, east: Double): List<LatLng> {
         if (pts.size <= 1) return pts
         val center = LatLng((south + north) / 2, midLng(west, east))
         val anchor = me?.takeIf { it.lat in south..north && inLng(it.lng, west, east) } ?: center
-        val reach = maxOf(NEAR_M, LatLng(south, west).distanceTo(LatLng(north, west)) / 2)
+        val viewHeightM = LatLng(south, west).distanceTo(LatLng(north, west))
+        val localReach = maxOf(LOCAL_MIN_M, viewHeightM * LOCAL_VIEW_MULT)
         val dist = pts.map { it.distanceTo(anchor) }
+        val denseLocal = localReach < NEAR_M && dist.count { it <= localReach } >= LOCAL_MIN_HITS
+        val reach = if (denseLocal) localReach else maxOf(NEAR_M, viewHeightM / 2)
+        val link = if (denseLocal) localReach * 0.6 else LINK_M
         val framed = BooleanArray(pts.size) { dist[it] <= reach }
         if (framed.none { it }) framed[pts.indices.minBy { dist[it] }] = true
         var grew = true
@@ -42,7 +55,7 @@ internal object ResultsFit {
             grew = false
             for (i in pts.indices) {
                 if (framed[i]) continue
-                if (pts.indices.any { j -> framed[j] && pts[i].distanceTo(pts[j]) <= LINK_M }) {
+                if (pts.indices.any { j -> framed[j] && pts[i].distanceTo(pts[j]) <= link }) {
                     framed[i] = true
                     grew = true
                 }

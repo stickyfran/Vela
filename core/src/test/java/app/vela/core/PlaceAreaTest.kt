@@ -49,4 +49,13 @@ class PlaceAreaTest {
         assertFalse(Place(id = "l", name = "Somewhere", location = at, reviewCount = 3).isAreaOrAddress())
         assertFalse(Place(id = "saved:1", name = "Home", location = at).isAreaOrAddress())
     }
+
+    @Test fun `international comma-separated cities frame at city zoom while numberless streets stay null`() {
+        assertEquals(CITY_ZOOM, Place(id = "int1", name = "Lyon", location = at, address = "Auvergne-Rhone-Alpes, France").areaZoom()!!, 0.0)
+        assertEquals(CITY_ZOOM, Place(id = "int2", name = "Seville", location = at, address = "Seville, Andalusia, Spain").areaZoom()!!, 0.0)
+        assertEquals(CITY_ZOOM, Place(id = "int3", name = "Osaka", location = at, address = "Osaka Prefecture, Japan").areaZoom()!!, 0.0)
+        assertEquals(CITY_ZOOM, Place(id = "us1", name = "St. Louis", location = at, address = "Missouri, USA").areaZoom()!!, 0.0)
+        assertNull(Place(id = "st1", name = "Calle Mayor", location = at, address = "Calle Mayor, Madrid, Spain").areaZoom())
+        assertNull(Place(id = "st2", name = "Main St", location = at, address = "Main St, Davis, CA").areaZoom())
+    }
 }

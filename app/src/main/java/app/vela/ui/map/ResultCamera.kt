@@ -153,6 +153,6 @@ internal fun ResultCamera.Tap.reveal(map: MapLibreMap, box: FloatArray, flight: 
     val d = ResultCamera.panToClear(pin.x, pin.y, box)
     if (kotlin.math.hypot(d[0], d[1]) <= 0.5f) return false
     // The padded center does not move with the camera, so it is still `now`.
-    map.animateCamera(CameraUpdateFactory.newLatLng(map.projection.fromScreenLocation(PointF(now.x - d[0], now.y - d[1]))), flight())
+    map.easeCamera(CameraUpdateFactory.newLatLng(map.projection.fromScreenLocation(PointF(now.x - d[0], now.y - d[1]))), 320, flight())
     return true
 }
