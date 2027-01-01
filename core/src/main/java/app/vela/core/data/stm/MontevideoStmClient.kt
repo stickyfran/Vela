@@ -2,13 +2,19 @@ package app.vela.core.data.stm
 
 import android.database.sqlite.SQLiteDatabase
 import app.vela.core.data.transit.Transitous
+import app.vela.core.data.transit.pack.TransitPackSqliteLoader
 import app.vela.core.data.transporteya.TransporteYaClient
 import app.vela.core.model.LatLng
 import app.vela.core.model.StopDeparture
 import app.vela.core.model.StopDepartureLine
 import app.vela.core.model.StopDepartures
+import app.vela.core.model.TransitItinerary
 import app.vela.core.model.TransitMode
 import app.vela.core.model.distanceTo
+import app.vela.core.transit.raptor.FrequencyRaptor
+import app.vela.core.transit.raptor.LiveVehicleSample
+import app.vela.core.transit.raptor.TimeBucket
+import app.vela.core.transit.raptor.TransitNetwork
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
@@ -38,6 +44,10 @@ object MontevideoStmClient {
     private var db: SQLiteDatabase? = null
     private val dbLock = Any()
 
+    @Volatile
+    private var cachedNetwork: TransitNetwork? = null
+    private val networkLock = Any()
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -57,6 +67,20 @@ object MontevideoStmClient {
         return lat in -35.15..-34.15 && lng in -57.10..-55.20
     }
 
+    /** Closes any open SQLite handle and drops cached graph/route state (used on pack upgrade). */
+    fun resetDb() {
+        synchronized(dbLock) {
+            runCatching { db?.close() }
+            db = null
+        }
+        synchronized(networkLock) {
+            cachedNetwork = null
+        }
+        synchronized(routeCacheLock) {
+            routeCache.clear()
+        }
+    }
+
     private fun openDb(): SQLiteDatabase? {
         db?.let { if (it.isOpen) return it }
         synchronized(dbLock) {
@@ -66,6 +90,16 @@ object MontevideoStmClient {
             return runCatching {
                 SQLiteDatabase.openDatabase(f.absolutePath, null, SQLiteDatabase.OPEN_READONLY).also { db = it }
             }.getOrNull()
+        }
+    }
+
+    /** Lazily loads the upgraded Transit Pack v2 graph into memory for Frequency-RAPTOR. */
+    fun getNetwork(): TransitNetwork? {
+        cachedNetwork?.let { return it }
+        val database = openDb() ?: return null
+        return synchronized(networkLock) {
+            cachedNetwork?.let { return@synchronized it }
+            TransitPackSqliteLoader.load(database, ::getColorForLine)?.also { cachedNetwork = it }
         }
     }
 
@@ -388,5 +422,63 @@ object MontevideoStmClient {
         }.sortedBy { it.upcoming.firstOrNull()?.epochSec ?: Long.MAX_VALUE }
 
         return StopDepartures(stationName = stopName, lines = departureLines)
+    }
+
+    /**
+     * Plans Montevideo/metropolitan STM itineraries on-device using Frequency-RAPTOR over
+     * Transit Pack v2, with live GPS ETA re-ranking on the first boarding leg and exact
+     * polyline slicing between board and alight stops.
+     */
+    fun planTrip(
+        http: OkHttpClient,
+        origin: LatLng,
+        destination: LatLng,
+        timeMode: Int = 0,
+        timeEpochSec: Long? = null,
+        prefer: Set<Int> = emptySet(),
+        routePref: Int = 0,
+    ): List<TransitItinerary> {
+        if (!isInCoverage(origin.lat, origin.lng) || !isInCoverage(destination.lat, destination.lng)) {
+            return emptyList()
+        }
+        val database = openDb() ?: return emptyList()
+        val network = getNetwork() ?: return emptyList()
+        val nowSec = System.currentTimeMillis() / 1000L
+        val querySec = if (timeMode == 0 || timeEpochSec == null) nowSec else timeEpochSec
+
+        val liveArrivals = if (timeMode == 0) {
+            val live = runCatching { getLiveBuses(http) }.getOrDefault(emptyList())
+            if (live.isNotEmpty()) {
+                val bucket = TimeBucket.fromEpochSec(querySec, network.zoneId)
+                val accessStops = network.stopsWithin(origin.lat, origin.lng, 1100.0)
+                val samples = live.map { v ->
+                    LiveVehicleSample(
+                        id = v.id,
+                        line = v.displayLine,
+                        variantSuffix = v.route_id,
+                        lat = v.latitude,
+                        lng = v.longitude,
+                        speedKmh = v.speed,
+                    )
+                }
+                network.projectLiveVehicles(samples, accessStops, bucket)
+            } else {
+                emptyMap()
+            }
+        } else {
+            emptyMap()
+        }
+
+        return FrequencyRaptor.plan(
+            network = network,
+            origin = origin,
+            destination = destination,
+            timeMode = timeMode,
+            timeEpochSec = querySec,
+            preferModes = prefer,
+            routePref = routePref,
+            liveArrivals = liveArrivals,
+            polylineProvider = { vid -> TransitPackSqliteLoader.readPolyline(database, vid, ::decodePolyline) },
+        )
     }
 }

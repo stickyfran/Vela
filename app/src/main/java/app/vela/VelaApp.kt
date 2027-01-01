@@ -155,8 +155,11 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         app.vela.core.data.transporteya.TransporteYaClient.cacheDir = cacheDir
         CoroutineScope(Dispatchers.IO).launch {
             runCatching {
+                val stmPackVersion = "2"
                 val outFile = java.io.File(filesDir, "stm_uy.sqlite")
-                if (!outFile.exists() || outFile.length() < 1_000_000L) {
+                val versionFile = java.io.File(filesDir, "stm_uy.version")
+                val installedVersion = runCatching { versionFile.readText().trim() }.getOrNull()
+                if (!outFile.exists() || outFile.length() < 1_000_000L || installedVersion != stmPackVersion) {
                     val tmpFile = java.io.File(filesDir, "stm_uy.sqlite.tmp")
                     try {
                         // AAPT2 strips .gz when packaging assets, so stm_uy.sqlite.gz is stored as stm_uy.sqlite
@@ -170,11 +173,14 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
                             }
                         }
                     }
+                    app.vela.core.data.stm.MontevideoStmClient.resetDb()
                     if (outFile.exists()) outFile.delete()
-                    tmpFile.renameTo(outFile)
+                    if (tmpFile.renameTo(outFile)) {
+                        runCatching { versionFile.writeText(stmPackVersion) }
+                    }
                 }
                 app.vela.core.data.stm.MontevideoStmClient.dbFile = outFile
-                android.util.Log.i("VelaSTM", "STM DB ready: ${outFile.length()} bytes")
+                android.util.Log.i("VelaSTM", "STM DB v$stmPackVersion ready: ${outFile.length()} bytes")
             }.onFailure { e ->
                 android.util.Log.e("VelaSTM", "Failed to unpack STM DB", e)
             }

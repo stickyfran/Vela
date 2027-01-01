@@ -1637,7 +1637,15 @@ object Transitous {
      *  "arrive by" to the planner. (It read 1 and 2 as arrive by, so "Depart at 08:30" listed the
      *  buses that ARRIVE before 08:30 whenever Google's answer was empty and this one was shown:
      *  issue #649.) */
-    internal fun planUrl(origin: LatLng, destination: LatLng, timeMode: Int, timeEpochSec: Long?, prefer: Set<Int>, max: Int = PLAN_MAX): String = buildString {
+    internal fun planUrl(
+        origin: LatLng,
+        destination: LatLng,
+        timeMode: Int,
+        timeEpochSec: Long?,
+        prefer: Set<Int>,
+        max: Int = PLAN_MAX,
+        routePref: Int = 0,
+    ): String = buildString {
         append(base()).append("/api/v1/plan?fromPlace=").append(origin.lat).append(',').append(origin.lng)
         append("&toPlace=").append(destination.lat).append(',').append(destination.lng)
         append("&numItineraries=").append(max)
@@ -1647,6 +1655,10 @@ object Transitous {
         }
         val modes = prefer.mapNotNull { PLAN_MODES[it] }
         if (modes.isNotEmpty()) append("&transitModes=").append(modes.joinToString(","))
+        if (routePref == 3) {
+            append("&maxPreTransitTime=").append(LESS_WALK_PREPOST_S)
+            append("&maxPostTransitTime=").append(LESS_WALK_PREPOST_S)
+        }
     }
 
     /**
@@ -1655,16 +1667,24 @@ object Transitous {
      * a GTFS planner knows only the timetable and current lateness, so this runs when Google is off
      * ("Use Vela without Google") or answered nothing. [timeMode] is the chooser's: 0 leave now, 1 depart
      * at, 2 arrive by, 3 last available (treated as arrive by). [prefer] is the chooser's vehicle numbering
-     * (0 bus, 1 subway, 2 train, 3 tram); empty = every mode. Same [TransitItinerary] shape the
-     * Google parser feeds, so the chooser, the map drawing and step-by-step guidance render it unchanged.
+     * (0 bus, 1 subway, 2 train, 3 tram); empty = every mode. [routePref] is 0 best, 2 fewer transfers,
+     * 3 less walking (caps pre/post walk to [LESS_WALK_PREPOST_S] with an automatic unconstrained retry).
+     * Same [TransitItinerary] shape the Google parser feeds, so the chooser, the map drawing and
+     * step-by-step guidance render it unchanged.
      */
     fun plan(
         http: OkHttpClient, origin: LatLng, destination: LatLng,
-        timeMode: Int = 0, timeEpochSec: Long? = null, prefer: Set<Int> = emptySet(), max: Int = PLAN_MAX,
+        timeMode: Int = 0, timeEpochSec: Long? = null, prefer: Set<Int> = emptySet(),
+        max: Int = PLAN_MAX, routePref: Int = 0,
     ): List<TransitItinerary> {
-        val url = planUrl(origin, destination, timeMode, timeEpochSec, prefer, max)
-        val body = get(http, url) ?: return emptyList()
-        return runCatching { parsePlan(body, origin, destination) }.getOrDefault(emptyList())
+        val url = planUrl(origin, destination, timeMode, timeEpochSec, prefer, max, routePref)
+        val body = get(http, url)
+        val primary = body?.let { runCatching { parsePlan(it, origin, destination) }.getOrDefault(emptyList()) }.orEmpty()
+        if (primary.isNotEmpty() || routePref != 3) return primary
+        // Suburban stops farther than 10 min walk: retry without the pre/post walk cap.
+        val fallbackUrl = planUrl(origin, destination, timeMode, timeEpochSec, prefer, max, routePref = 0)
+        val fallbackBody = get(http, fallbackUrl) ?: return emptyList()
+        return runCatching { parsePlan(fallbackBody, origin, destination) }.getOrDefault(emptyList())
     }
 
     /** A leg's drawn path from the planner's `legGeometry` (an encoded polyline with its own
@@ -2016,7 +2036,9 @@ object Transitous {
 
     private fun delayText(min: Int): String? = app.vela.core.i18n.DelayText.of(min)
 
-    private const val PLAN_MAX = 5
+    private const val PLAN_MAX = 8
+    /** Max walk seconds before/after transit when the user selects "Less walking" (routePref == 3). */
+    private const val LESS_WALK_PREPOST_S = 600
     /** The chooser's vehicle numbers (Google's, issue #431) as the planner's mode names. */
     private val PLAN_MODES = mapOf(0 to "BUS", 1 to "SUBWAY", 2 to "RAIL", 3 to "TRAM")
     /** Bike-share trips asked for, and the most kept. */

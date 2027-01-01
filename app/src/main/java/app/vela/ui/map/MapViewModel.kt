@@ -9490,27 +9490,39 @@ class MapViewModel @Inject constructor(
         if (_state.value.travelMode == TravelMode.TRANSIT) route(TravelMode.TRANSIT)
     }
 
-    /** Transit itineraries: Google's page first (traffic-aware and history-aware times), Transitous'
-     *  own planner when Google is off, answered nothing, or answered with walking only. One shape
-     *  either way. */
+    /** Transit itineraries: local on-device Frequency-RAPTOR packs first when covering both ends
+     *  (zero WebView overhead + live GPS ETA re-ranking), then Google's page (traffic-aware and
+     *  history-aware times), then Transitous' planner ranked by [TransitRanker]. */
     private suspend fun transitTrips(origin: LatLng, dest: LatLng, timeModeIn: Int = 0, timeEpochSecIn: Long? = null, prefer: Set<Int> = emptySet(), routePref: Int = 0): List<app.vela.core.model.TransitItinerary> {
         // The screenshot clock dial turns "leave now" into "depart at" the pinned time.
         val demo = app.vela.ui.DemoClock.epochSec()
         val timeMode = if (timeModeIn == 0 && demo != null) 1 else timeModeIn
         val timeEpochSec = if (timeModeIn == 0 && demo != null) demo else timeEpochSecIn
+        if (app.vela.core.data.stm.MontevideoStmClient.isInCoverage(origin.lat, origin.lng) &&
+            app.vela.core.data.stm.MontevideoStmClient.isInCoverage(dest.lat, dest.lng)
+        ) {
+            val local = withContext(Dispatchers.IO) {
+                runCatching {
+                    app.vela.core.data.stm.MontevideoStmClient.planTrip(http, origin, dest, timeMode, timeEpochSec, prefer, routePref)
+                }.getOrDefault(emptyList())
+            }
+            if (local.isNotEmpty() && !app.vela.core.data.transit.TransitOrder.walkOnly(local)) {
+                android.util.Log.i("VelaTransit", "local STM RAPTOR returned ${local.size} trips")
+                return local
+            }
+        }
         val google = if (googleOff()) emptyList() else runCatching { webDirections.transit(origin, dest, timeMode, timeEpochSec, prefer, routePref) }.getOrDefault(emptyList())
         val walkOnly = app.vela.core.data.transit.TransitOrder.walkOnly(google)
         if (google.isNotEmpty() && !walkOnly) return google
         val planned = withContext(Dispatchers.IO) {
-            runCatching { app.vela.core.data.transit.Transitous.plan(http, origin, dest, timeMode, timeEpochSec, prefer) }.getOrDefault(emptyList())
+            runCatching { app.vela.core.data.transit.Transitous.plan(http, origin, dest, timeMode, timeEpochSec, prefer, routePref = routePref) }.getOrDefault(emptyList())
         }
         if (walkOnly) {
-            val out = app.vela.core.data.transit.TransitOrder.ridesBeforeWalk(google, planned, routePref)
+            val out = app.vela.core.data.transit.TransitRanker.ridesBeforeWalk(google, planned, routePref)
             android.util.Log.i("VelaTransit", "google walk only: planner rides ${out.size - google.size}")
             return out
         }
-        // The open planner has no such flag here: order its answers by the same preference.
-        return app.vela.core.data.transit.TransitOrder.byPreference(planned, routePref)
+        return app.vela.core.data.transit.TransitRanker.rank(planned, routePref)
     }
 
     private fun routeTransit(origin: LatLng, dest: LatLng, timeMode: Int = 0, timeEpochSec: Long? = null, etaKey: String? = null) {
@@ -9583,10 +9595,12 @@ class MapViewModel @Inject constructor(
         val known = modeEtaCache[key].orEmpty()
         // Drive from Google's reply alone (MapDataSource.driveEta), the open router's modes next;
         // transit last because it is a hidden-WebView page load.
+        val localStmCovered = app.vela.core.data.stm.MontevideoStmClient.isInCoverage(origin.lat, origin.lng) &&
+            app.vela.core.data.stm.MontevideoStmClient.isInCoverage(dest.lat, dest.lng)
         val missing = listOf(TravelMode.DRIVE, TravelMode.WALK, TravelMode.BICYCLE, TravelMode.TRANSIT)
             .filter { it != except && it !in known }
-            .filter { it != TravelMode.TRANSIT || app.vela.core.data.RoutingPrefs.googleTraffic || googleOff() } // a Google page load, unless the planner answers
-            .filter { it != TravelMode.TRANSIT || !app.vela.ui.MemoryPressure.lowRam } // avoid speculative transit WebView OOM/stutter
+            .filter { it != TravelMode.TRANSIT || localStmCovered || app.vela.core.data.RoutingPrefs.googleTraffic || googleOff() } // local pack needs no WebView
+            .filter { it != TravelMode.TRANSIT || localStmCovered || !app.vela.ui.MemoryPressure.lowRam } // avoid speculative transit WebView OOM/stutter
             .filter { ModeEtaDials.on(it) } // a mode's dial can turn its prefetch off
         if (missing.isEmpty()) return
         modeEtaJob = viewModelScope.launch {

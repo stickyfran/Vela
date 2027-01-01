@@ -60,6 +60,18 @@ class TransitousPlanTest {
         org.junit.Assert.assertFalse(Transitous.planUrl(o, d, 0, null, emptySet()).contains("time="))
     }
 
+    @Test fun routePrefCapsPrePostWalkForLessWalking() {
+        val o = app.vela.core.model.LatLng(38.5449, -121.7405); val d = app.vela.core.model.LatLng(38.5816, -121.4944)
+        val balanced = Transitous.planUrl(o, d, 0, null, emptySet(), routePref = 0)
+        org.junit.Assert.assertTrue(balanced.contains("numItineraries=8"))
+        org.junit.Assert.assertFalse(balanced.contains("maxPreTransitTime="))
+        org.junit.Assert.assertFalse(balanced.contains("maxPostTransitTime="))
+        val lessWalk = Transitous.planUrl(o, d, 0, null, emptySet(), routePref = 3)
+        org.junit.Assert.assertTrue(lessWalk.contains("maxPreTransitTime=600"))
+        org.junit.Assert.assertTrue(lessWalk.contains("maxPostTransitTime=600"))
+        org.junit.Assert.assertFalse(lessWalk.contains("maxTransfers="))
+    }
+
     @Test fun requestsAskForTheAppLanguage() {
         val u = "https://api.transitous.org/api/v1/stoptimes?stopId=x&n=5"
         assertEquals("$u&language=ja", Transitous.withLanguage(u, java.util.Locale.JAPAN))
