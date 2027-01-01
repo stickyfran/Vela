@@ -156,7 +156,7 @@ class FrequencyRaptorTest {
         // Direct slow bus right beside origin and dest.
         val directSlow = RaptorPattern(
             "u:d", "LOCAL", "Near Dest", TransitMode.BUS, "#0072BC", false, "U",
-            intArrayOf(0, 2), intArrayOf(0, 3400), uniformProfiles(600, 14.0),
+            intArrayOf(0, 2), intArrayOf(0, 3400), uniformProfiles(600, 20.0),
         )
         // Fast 1-transfer express requiring ~650 m walk at each end.
         val xferA = RaptorPattern(
